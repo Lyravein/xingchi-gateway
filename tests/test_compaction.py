@@ -1,8 +1,10 @@
 """Tes kompakasi input untuk menembus batas pesan upstream."""
 
+import io
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 
 from xingchi_gateway.compaction import (
     compact_input_items,
@@ -395,6 +397,103 @@ class CompactionTests(GatewayTestCase):
             )
             self.assertEqual(status, 400)
             self.assertEqual(seen_lengths, [80])
+        finally:
+            self.stop_admin_server(server, thread)
+            up.shutdown()
+            up.server_close()
+            up_thread.join(timeout=2)
+
+    def test_51_diagnostic_logs_compact_failover_and_stream_incomplete(self):
+        # 1) Proactive compaction log + stream done_without_completed log
+        self.upstream.fixture["responses_content_type"] = "text/event-stream"
+        self.upstream.fixture["responses_events"] = [
+            {
+                "type": "response.output_text.delta",
+                "data": {"type": "response.output_text.delta", "delta": "Hi"},
+            }
+        ]
+        buf = io.StringIO()
+        with patch("sys.stderr", buf):
+            status, _, _ = self.post_chat(
+                {
+                    "model": "gpt-6.1-sol",
+                    "messages": _build_chat_history(30),
+                    "stream": True,
+                }
+            )
+        self.assertEqual(status, 200)
+        logs = buf.getvalue()
+        self.assertIn("COMPACT proactive /v1/chat/completions ", logs)
+        self.assertIn("folded=", logs)
+        self.assertIn(
+            "STREAM_INCOMPLETE /v1/chat/completions reason=done_without_completed",
+            logs,
+        )
+        self.assertNotIn(UPSTREAM_KEY, logs)
+        self.assertNotIn(GATEWAY_KEY, logs)
+
+        # 2) Failover log on 429
+        class RateLimitOnceHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                auth = self.headers.get("Authorization", "")
+                if auth == "Bearer secret-one":
+                    status_code = 429
+                    body = b'{"error":{"message":"rate limit","code":"rate_limit"}}'
+                else:
+                    status_code = 200
+                    body = b'{"id":"resp_ok","output":[],"usage":{}}'
+                self.close_connection = True
+                self.send_response(status_code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+        up = ThreadingHTTPServer(("127.0.0.1", 0), RateLimitOnceHandler)
+        up_thread = threading.Thread(target=up.serve_forever, daemon=True)
+        up_thread.start()
+        host, port = up.server_address
+        config = create_config(
+            api_key="",
+            base_url=f"http://{host}:{port}",
+            user_agent=DEFAULT_USER_AGENT,
+            gateway_api_key=GATEWAY_KEY,
+            keys_file=self.keys_path,
+            admin_token="admin-secret-test",
+        )
+        server = create_server(config, port=0)
+        server.keystore.add_group("diag", "Diag", "responses")
+        server.keystore.add_key("diag", "secret-one", "k1")
+        server.keystore.add_key("diag", "secret-two", "k2")
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            buf2 = io.StringIO()
+            with patch("sys.stderr", buf2):
+                status, _ = self.request_port(
+                    server.server_address[1],
+                    "POST",
+                    "/diag/v1/chat/completions",
+                    {"model": "gpt-6.1-sol", "messages": [{"role": "user", "content": "Hi"}]},
+                    authorization=GATEWAY_KEY,
+                )
+            self.assertEqual(status, 200)
+            failover_logs = buf2.getvalue()
+            self.assertIn(
+                "FAILOVER /diag/v1/chat/completions status=429 next=k2",
+                failover_logs,
+            )
+            self.assertNotIn("secret-one", failover_logs)
+            self.assertNotIn("secret-two", failover_logs)
         finally:
             self.stop_admin_server(server, thread)
             up.shutdown()

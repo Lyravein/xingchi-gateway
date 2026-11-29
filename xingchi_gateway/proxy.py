@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import sys
 import time
 
 from . import compaction, debugdump, stats
@@ -73,6 +74,9 @@ class RequestTrace:
 
 class ProxyMixin:
     """Potongan handler yang berbicara ke upstream."""
+
+    def _log_event(self, message: str) -> None:
+        sys.stderr.write(f"{message}\n")
 
     def _resolve_candidates(
         self, api_key: str | None = None, candidates: list[dict] | None = None
@@ -163,6 +167,12 @@ class ProxyMixin:
             if cooldown is not None:
                 self._mark_key_failed(candidate, cooldown)
                 if index + 1 < total:
+                    route = trace.context["route"] if trace is not None else path
+                    next_cand = candidates[index + 1]
+                    next_label = next_cand.get("label") or f"idx:{index + 1}"
+                    self._log_event(
+                        f"FAILOVER {route} status={failure.status} next={next_label}"
+                    )
                     continue
             break
 
@@ -320,6 +330,12 @@ class ProxyMixin:
                 mode=self.config.input_compact_mode,
                 tool_max_chars=self.config.compact_tool_max_chars,
             )
+            if folded > 0:
+                before = len(payload_obj.get("input", []))
+                after = len(compacted.get("input", []))
+                self._log_event(
+                    f"COMPACT proactive {trace.context['route']} {before}->{after} folded={folded}"
+                )
         else:
             compacted, folded = payload_obj, 0
 
@@ -357,6 +373,11 @@ class ProxyMixin:
                 tool_max_chars=self.config.compact_tool_max_chars,
             )
             if folded2 > 0:
+                before = len(compacted.get("input", []))
+                after = len(retried.get("input", []))
+                self._log_event(
+                    f"COMPACT reactive {trace.context['route']} {before}->{after} folded={folded2}"
+                )
                 retry_body = json.dumps(
                     retried, ensure_ascii=False, separators=(",", ":")
                 ).encode("utf-8")
@@ -472,6 +493,14 @@ class ProxyMixin:
                             separators=(",", ":"),
                         )
                 if not self.write_bytes(f"data: {data}\n\n".encode("utf-8")):
+                    route = (
+                        trace.context["route"]
+                        if trace is not None
+                        else self.request_path()
+                    )
+                    self._log_event(
+                        f"STREAM_INCOMPLETE {route} reason=client_disconnected"
+                    )
                     break
                 self.flush_client()
         finally:
@@ -569,6 +598,7 @@ class ProxyMixin:
         sent_completed = False
         disconnected = False
 
+        route = trace.context["route"] if trace is not None else self.request_path()
         try:
             for event_name, data in read_stream_response(response):
                 if not data:
@@ -577,6 +607,9 @@ class ProxyMixin:
                     self.accumulate_sse(trace, data)
                 if data == "[DONE]":
                     if not sent_completed:
+                        self._log_event(
+                            f"STREAM_INCOMPLETE {route} reason=done_without_completed"
+                        )
                         if not self.write_sse_json(stream_done_chunk(state)):
                             disconnected = True
                             break
@@ -616,8 +649,12 @@ class ProxyMixin:
             if trace is not None:
                 self.dump_response(trace, stream=True)
 
+        if disconnected and not sent_completed:
+            self._log_event(f"STREAM_INCOMPLETE {route} reason=client_disconnected")
+            return
         if disconnected or sent_completed:
             return
+        self._log_event(f"STREAM_INCOMPLETE {route} reason=upstream_eof")
         if not self.write_sse_json(stream_closed_chunk(state)):
             return
         self.write_done()
