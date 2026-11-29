@@ -13,6 +13,12 @@ DEFAULT_BASE_URL = "https://api.xingchiapi.com"
 DEFAULT_USER_AGENT = "codex_cli_rs/0.77.0"
 DEFAULT_MODEL = "gpt-6.1-sol"
 DEFAULT_DEBUG_MAX_BODY = 262144
+DEFAULT_MAX_INPUT_ITEMS = 90
+DEFAULT_INPUT_COMPACT_MODE = "fold"
+VALID_COMPACT_MODES = {"fold", "drop", "off"}
+DEFAULT_COMPACT_TOOL_MAX_CHARS = 4000
+DEFAULT_MAX_REQUEST_BODY = 16 * 1024 * 1024
+DEFAULT_KEY_COOLDOWN_SECONDS = 60.0
 _TRUE_VALUES = {"1", "true", "yes"}
 
 @dataclass(frozen=True)
@@ -30,6 +36,11 @@ class GatewayConfig:
     debug_dir: str = ""
     debug_max_body: int = DEFAULT_DEBUG_MAX_BODY
     stats_file: str = ""
+    max_input_items: int = DEFAULT_MAX_INPUT_ITEMS
+    input_compact_mode: str = DEFAULT_INPUT_COMPACT_MODE
+    compact_tool_max_chars: int = DEFAULT_COMPACT_TOOL_MAX_CHARS
+    max_request_body: int = DEFAULT_MAX_REQUEST_BODY
+    key_cooldown_seconds: float = DEFAULT_KEY_COOLDOWN_SECONDS
 
 
 def load_dotenv(path: str = ".env") -> None:
@@ -106,10 +117,59 @@ def _env_positive_int(explicit, name: str, default: int) -> int:
     return value
 
 
+def _env_non_negative_int(explicit, name: str, default: int) -> int:
+    raw = explicit if explicit is not None else os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be an integer") from exc
+    if value < 0:
+        raise ValueError(f"{name} must be zero or greater")
+    return value
+
+
+def _env_non_negative_float(explicit, name: str, default: float) -> float:
+    raw = explicit if explicit is not None else os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a number") from exc
+    if value < 0:
+        raise ValueError(f"{name} must be zero or greater")
+    return value
+
+
+def _env_compact_mode(explicit: str | None) -> str:
+    raw = (
+        os.environ.get("GATEWAY_INPUT_COMPACT_MODE", DEFAULT_INPUT_COMPACT_MODE)
+        if explicit is None
+        else explicit
+    )
+    mode = str(raw).strip().lower() or DEFAULT_INPUT_COMPACT_MODE
+    if mode not in VALID_COMPACT_MODES:
+        raise ValueError(
+            "GATEWAY_INPUT_COMPACT_MODE must be fold, drop, or off"
+        )
+    return mode
+
+
+def _require_api_key(api_key: str, admin_token: str, keys_file: str) -> None:
+    if api_key.strip():
+        return
+    if admin_token.strip() or os.path.exists(keys_file):
+        return
+    raise ValueError("XINGCHI_API_KEY is required")
+
+
 def config_from_env() -> GatewayConfig:
-    api_key = os.environ.get("XINGCHI_API_KEY", "")
-    if not api_key.strip():
-        raise ValueError("XINGCHI_API_KEY is required")
+    api_key = os.environ.get("XINGCHI_API_KEY", "").strip()
+    keys_file = os.environ.get("GATEWAY_KEYS_FILE", "keys.json").strip() or "keys.json"
+    admin_token = os.environ.get("GATEWAY_ADMIN_TOKEN", "").strip()
+    _require_api_key(api_key, admin_token, keys_file)
 
     base_url = os.environ.get("XINGCHI_BASE_URL", DEFAULT_BASE_URL).strip()
     if not base_url:
@@ -135,8 +195,6 @@ def config_from_env() -> GatewayConfig:
     _validate_timeout(upstream_timeout)
 
     gateway_api_key = os.environ.get("GATEWAY_API_KEY", "").strip()
-    keys_file = os.environ.get("GATEWAY_KEYS_FILE", "keys.json").strip() or "keys.json"
-    admin_token = os.environ.get("GATEWAY_ADMIN_TOKEN", "").strip()
 
     return GatewayConfig(
         api_key=api_key,
@@ -154,6 +212,19 @@ def config_from_env() -> GatewayConfig:
             None, "GATEWAY_DEBUG_MAX_BODY", DEFAULT_DEBUG_MAX_BODY
         ),
         stats_file=_resolve_stats_file(None, keys_file),
+        max_input_items=_env_non_negative_int(
+            None, "GATEWAY_MAX_INPUT_ITEMS", DEFAULT_MAX_INPUT_ITEMS
+        ),
+        input_compact_mode=_env_compact_mode(None),
+        compact_tool_max_chars=_env_non_negative_int(
+            None, "GATEWAY_COMPACT_TOOL_MAX_CHARS", DEFAULT_COMPACT_TOOL_MAX_CHARS
+        ),
+        max_request_body=_env_positive_int(
+            None, "GATEWAY_MAX_REQUEST_BODY", DEFAULT_MAX_REQUEST_BODY
+        ),
+        key_cooldown_seconds=_env_non_negative_float(
+            None, "GATEWAY_KEY_COOLDOWN_SECONDS", DEFAULT_KEY_COOLDOWN_SECONDS
+        ),
     )
 
 
@@ -199,17 +270,25 @@ def create_config(
     debug_dir: str | None = None,
     debug_max_body: int | None = None,
     stats_file: str | None = None,
+    max_input_items: int | None = None,
+    input_compact_mode: str | None = None,
+    compact_tool_max_chars: int | None = None,
+    max_request_body: int | None = None,
+    key_cooldown_seconds: float | None = None,
 ) -> GatewayConfig:
     env_api_key = os.environ.get("XINGCHI_API_KEY", "")
-    resolved_api_key = env_api_key if api_key is None else api_key
-    if not resolved_api_key or not resolved_api_key.strip():
-        raise ValueError("XINGCHI_API_KEY is required")
-
+    resolved_api_key = (env_api_key if api_key is None else api_key).strip()
     resolved_keys_file = (
         os.environ.get("GATEWAY_KEYS_FILE", "keys.json").strip() or "keys.json"
         if keys_file is None
         else keys_file.strip() or "keys.json"
     )
+    resolved_admin_token = (
+        os.environ.get("GATEWAY_ADMIN_TOKEN", "").strip()
+        if admin_token is None
+        else admin_token.strip()
+    )
+    _require_api_key(resolved_api_key, resolved_admin_token, resolved_keys_file)
 
     return GatewayConfig(
         api_key=resolved_api_key,
@@ -231,15 +310,30 @@ def create_config(
             else gateway_api_key.strip()
         ),
         keys_file=resolved_keys_file,
-        admin_token=(
-            os.environ.get("GATEWAY_ADMIN_TOKEN", "").strip()
-            if admin_token is None
-            else admin_token.strip()
-        ),
+        admin_token=resolved_admin_token,
         debug_dump=_env_flag(debug_dump, "GATEWAY_DEBUG_DUMP"),
         debug_dir=_resolve_debug_dir(debug_dir, resolved_keys_file),
         debug_max_body=_env_positive_int(
             debug_max_body, "GATEWAY_DEBUG_MAX_BODY", DEFAULT_DEBUG_MAX_BODY
         ),
         stats_file=_resolve_stats_file(stats_file, resolved_keys_file),
+        max_input_items=_env_non_negative_int(
+            max_input_items, "GATEWAY_MAX_INPUT_ITEMS", DEFAULT_MAX_INPUT_ITEMS
+        ),
+        input_compact_mode=_env_compact_mode(input_compact_mode),
+        compact_tool_max_chars=_env_non_negative_int(
+            compact_tool_max_chars,
+            "GATEWAY_COMPACT_TOOL_MAX_CHARS",
+            DEFAULT_COMPACT_TOOL_MAX_CHARS,
+        ),
+        max_request_body=_env_positive_int(
+            max_request_body,
+            "GATEWAY_MAX_REQUEST_BODY",
+            DEFAULT_MAX_REQUEST_BODY,
+        ),
+        key_cooldown_seconds=_env_non_negative_float(
+            key_cooldown_seconds,
+            "GATEWAY_KEY_COOLDOWN_SECONDS",
+            DEFAULT_KEY_COOLDOWN_SECONDS,
+        ),
     )

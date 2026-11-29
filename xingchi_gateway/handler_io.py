@@ -9,9 +9,37 @@ from __future__ import annotations
 import http.client
 import json
 
+from .translate import strip_instructions
 from .upstream import UpstreamFailure
 
 _CLIENT_GONE = (BrokenPipeError, ConnectionResetError, OSError)
+_DEFAULT_MAX_BODY = 16 * 1024 * 1024
+
+
+class RequestBodyTooLarge(Exception):
+    """Dilempar ketika ukuran request body melebihi batas yang dikonfigurasi."""
+
+
+def close_quietly(response) -> None:
+    try:
+        response.close()
+    except Exception:
+        pass
+
+
+def sanitize_json_body(body: bytes, content_type: str) -> bytes:
+    """Buang instructions dari body JSON upstream; biarkan selain JSON apa adanya."""
+    if "application/json" not in content_type.lower():
+        return body
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return body
+    return json.dumps(
+        strip_instructions(parsed),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
 
 
 class HandlerIO:
@@ -42,16 +70,25 @@ class HandlerIO:
     def send_error_body(
         self, status: int, error_type: str, code, message: str
     ) -> None:
+        self.close_connection = True
         error: dict = {"message": message, "type": error_type}
         if code is not None:
             error["code"] = code
-        self.send_json(status, {"error": error})
+        self.send_json(status, {"error": error}, headers={"Connection": "close"})
 
     def send_unauthorized(self) -> None:
         self.send_error_body(401, "unauthorized", "unauthorized", "Unauthorized")
 
     def send_invalid_json(self) -> None:
         self.send_error_body(400, "invalid_json", "invalid_json", "Invalid JSON")
+
+    def send_payload_too_large(self) -> None:
+        self.send_error_body(
+            413,
+            "payload_too_large",
+            "payload_too_large",
+            "Request body too large",
+        )
 
     def send_not_found(self) -> None:
         self.send_error_body(404, "not_found", "not_found", "Not Found")
@@ -70,13 +107,61 @@ class HandlerIO:
             failure.message,
         )
 
+    def _max_request_body(self) -> int:
+        config = getattr(self, "config", None)
+        limit = getattr(config, "max_request_body", _DEFAULT_MAX_BODY)
+        return limit if isinstance(limit, int) and limit > 0 else _DEFAULT_MAX_BODY
+
+    def _read_chunked_body(self, limit: int) -> bytes:
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            try:
+                size_line = self.rfile.readline(65536)
+            except (OSError, http.client.IncompleteRead):
+                return b"".join(chunks)
+            if not size_line:
+                break
+            size_text = size_line.split(b";", 1)[0].strip()
+            try:
+                size = int(size_text, 16)
+            except ValueError:
+                return b""
+            if size < 0:
+                return b""
+            if size == 0:
+                while True:
+                    try:
+                        trailer = self.rfile.readline(65536)
+                    except (OSError, http.client.IncompleteRead):
+                        break
+                    if not trailer or trailer in (b"\r\n", b"\n"):
+                        break
+                break
+            total += size
+            if total > limit:
+                raise RequestBodyTooLarge()
+            try:
+                data = self.rfile.read(size)
+                self.rfile.readline(4)
+            except (OSError, http.client.IncompleteRead):
+                return b"".join(chunks)
+            chunks.append(data)
+        return b"".join(chunks)
+
     def read_request_body(self) -> bytes:
+        limit = self._max_request_body()
+        transfer_encoding = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in transfer_encoding:
+            return self._read_chunked_body(limit)
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             return b""
         if length <= 0:
             return b""
+        if length > limit:
+            raise RequestBodyTooLarge()
         try:
             return self.rfile.read(length)
         except (OSError, http.client.IncompleteRead):

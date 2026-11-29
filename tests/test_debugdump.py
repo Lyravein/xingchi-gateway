@@ -185,3 +185,27 @@ class DebugDumpTests(GatewayTestCase):
                 self.assertIn("Halo ", response["body"])
             finally:
                 self.stop_admin_server(server, thread)
+
+    def test_45_debug_dump_writes_upstream_on_error(self):
+        self.upstream.fixture["responses_status"] = 403
+        self.upstream.fixture["responses_payload"] = {
+            "error": {"message": "forbidden", "code": "forbidden"}
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            server, thread = self.start_server(
+                debug_dump=True, debug_dir=directory
+            )
+            try:
+                status, _ = self.request_port(
+                    server.server_address[1],
+                    "POST",
+                    "/v1/chat/completions",
+                    CHAT_BODY,
+                    authorization=GATEWAY_KEY,
+                )
+                self.assertEqual(status, 403)
+                self.assertEqual(len(self.dump_files(directory, "inbound")), 1)
+                self.assertEqual(len(self.dump_files(directory, "upstream")), 1)
+                self.assertEqual(len(self.dump_files(directory, "response")), 1)
+            finally:
+                self.stop_admin_server(server, thread)

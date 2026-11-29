@@ -531,3 +531,153 @@ class TranslateProxyTests(GatewayTestCase):
             self.upstream.requests[-1]["body"].decode("utf-8")
         )
         self.assertEqual(translated["instructions"], "Aturan khusus")
+
+    def test_40_translation_tool_choice_image_reasoning_and_response_format(self):
+        self.upstream.fixture["responses_payload"] = {
+            "id": "resp_ext",
+            "output": [],
+            "usage": {},
+        }
+        status, _, _ = self.post_chat(
+            {
+                "model": "gpt-6.1-sol",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Lihat "},
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": "https://example.com/a.png",
+                                    "detail": "high",
+                                },
+                            },
+                        ],
+                    }
+                ],
+                "tool_choice": {
+                    "type": "function",
+                    "function": {"name": "weather"},
+                },
+                "reasoning_effort": "high",
+                "response_format": {"type": "json_object"},
+            }
+        )
+        self.assertEqual(status, 200)
+        sent = json.loads(self.upstream.requests[-1]["body"].decode("utf-8"))
+        self.assertEqual(
+            sent["tool_choice"], {"type": "function", "name": "weather"}
+        )
+        self.assertEqual(sent["reasoning"], {"effort": "high"})
+        self.assertEqual(sent["text"], {"format": {"type": "json_object"}})
+        self.assertEqual(
+            sent["input"][0]["content"],
+            [
+                {"type": "input_text", "text": "Lihat "},
+                {
+                    "type": "input_image",
+                    "image_url": "https://example.com/a.png",
+                    "detail": "high",
+                },
+            ],
+        )
+
+    def test_41_sse_refusal_and_incomplete_events(self):
+        self.upstream.fixture["responses_content_type"] = "text/event-stream"
+        self.upstream.fixture["responses_events"] = [
+            {
+                "type": "response.refusal.delta",
+                "data": {"type": "response.refusal.delta", "delta": "Maaf"},
+            },
+            {
+                "type": "response.incomplete",
+                "data": {
+                    "type": "response.incomplete",
+                    "response": {
+                        "id": "resp_inc",
+                        "created_at": 1710000010,
+                        "model": "gpt-6.1-sol",
+                        "status": "incomplete",
+                        "incomplete_details": {"reason": "max_output_tokens"},
+                        "usage": {
+                            "input_tokens": 5,
+                            "output_tokens": 2,
+                            "total_tokens": 7,
+                        },
+                    },
+                },
+            },
+        ]
+        status, _, body = self.post_chat(
+            {
+                "model": "gpt-6.1-sol",
+                "messages": [{"role": "user", "content": "Tes"}],
+                "stream": True,
+            }
+        )
+        self.assertEqual(status, 200)
+        chunks, done = self.parse_sse(body)
+        self.assertTrue(done)
+        self.assertEqual(chunks[0]["choices"][0]["delta"]["refusal"], "Maaf")
+        self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "length")
+
+    def test_42_http_hardening_healthz_413_chunked_and_connection_close(self):
+        # /healthz bebas auth
+        status, _, body = self.request("GET", "/healthz", gateway_key=None)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.parse_json(body)["status"], "ok")
+
+        # 401 mengirim Connection: close agar keep-alive tidak korup
+        conn = http.client.HTTPConnection("127.0.0.1", self.gateway_port, timeout=3)
+        conn.request(
+            "POST",
+            "/v1/chat/completions",
+            body=b'{"messages":[{"role":"user","content":"Hi"}]}',
+            headers={"Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        self.assertEqual(resp.status, 401)
+        self.assertEqual(resp.getheader("Connection"), "close")
+        conn.close()
+
+        # Transfer-Encoding: chunked didukung
+        self.upstream.fixture["responses_payload"] = {
+            "id": "resp_chunked",
+            "output": [],
+            "usage": {},
+        }
+        payload = b'{"model":"gpt-6.1-sol","messages":[{"role":"user","content":"Chunk"}]}'
+        chunked_body = (
+            f"{len(payload):x}\r\n".encode("ascii") + payload + b"\r\n0\r\n\r\n"
+        )
+        conn = http.client.HTTPConnection("127.0.0.1", self.gateway_port, timeout=3)
+        conn.request(
+            "POST",
+            "/v1/chat/completions",
+            body=chunked_body,
+            headers={
+                "Authorization": f"Bearer {GATEWAY_KEY}",
+                "Content-Type": "application/json",
+                "Transfer-Encoding": "chunked",
+            },
+        )
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 200)
+
+        # 413 jika melebihi max_request_body
+        server, thread = self.start_server(max_request_body=32)
+        try:
+            status, _ = self.request_port(
+                server.server_address[1],
+                "POST",
+                "/v1/chat/completions",
+                {"model": "gpt-6.1-sol", "messages": [{"role": "user", "content": "x" * 100}]},
+                authorization=GATEWAY_KEY,
+            )
+            self.assertEqual(status, 413)
+        finally:
+            self.stop_admin_server(server, thread)

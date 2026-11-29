@@ -206,3 +206,41 @@ class StatsTests(GatewayTestCase):
 
         after = os.path.getsize(default_path) if os.path.exists(default_path) else 0
         self.assertEqual(after, before)
+
+    def test_46_summarize_includes_rotated_backup_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "stats.jsonl")
+            config = create_config(
+                api_key=UPSTREAM_KEY,
+                base_url=self.base_url,
+                keys_file=self.keys_path,
+                stats_file=path,
+            )
+            original = stats.MAX_BYTES
+            stats.MAX_BYTES = 10
+            try:
+                stats.record(config, {
+                    "ts": "2026-11-20T00:00:00Z",
+                    "group": "gpt",
+                    "model": "m",
+                    "status": 200,
+                    "prompt_tokens": 5,
+                    "completion_tokens": 2,
+                })
+                stats.record(config, {
+                    "ts": "2026-11-20T00:00:01Z",
+                    "group": "gpt",
+                    "model": "m",
+                    "status": 200,
+                    "prompt_tokens": 7,
+                    "completion_tokens": 3,
+                })
+            finally:
+                stats.MAX_BYTES = original
+
+            now = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+            summary = stats.summarize(config, now=now)
+            today_gpt = summary["today"]["groups"]["gpt"]
+            self.assertEqual(today_gpt["count"], 2)
+            self.assertEqual(today_gpt["prompt_tokens"], 12)
+            self.assertEqual(today_gpt["completion_tokens"], 5)

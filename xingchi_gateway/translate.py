@@ -65,6 +65,51 @@ def _message_item(role: str, text: str) -> dict:
     return {"role": role, "content": [{"type": content_type, "text": text}]}
 
 
+def _user_content_parts(content) -> list[dict]:
+    if not isinstance(content, list):
+        return [{"type": "input_text", "text": extract_text(content)}]
+
+    result: list[dict] = []
+    pending_text: list[str] = []
+
+    def flush_text() -> None:
+        if pending_text:
+            result.append({"type": "input_text", "text": "".join(pending_text)})
+            pending_text.clear()
+
+    for part in content:
+        if isinstance(part, str):
+            pending_text.append(part)
+            continue
+        if not isinstance(part, dict):
+            continue
+        part_type = part.get("type")
+        if part_type == "image_url":
+            image_field = part.get("image_url")
+            url = (
+                image_field.get("url")
+                if isinstance(image_field, dict)
+                else image_field
+            )
+            if isinstance(url, str) and url.startswith(("http://", "https://", "data:")):
+                flush_text()
+                image_item: dict = {"type": "input_image", "image_url": url}
+                if isinstance(image_field, dict):
+                    detail = image_field.get("detail")
+                    if isinstance(detail, str) and detail:
+                        image_item["detail"] = detail
+                result.append(image_item)
+            continue
+        text = part.get("text")
+        if isinstance(text, str):
+            pending_text.append(text)
+
+    flush_text()
+    if not result:
+        return [{"type": "input_text", "text": ""}]
+    return result
+
+
 def _function_call_items(tool_calls: list) -> list[dict]:
     items = []
     for call in tool_calls:
@@ -117,7 +162,7 @@ def _message_to_items(message: dict) -> tuple[list[str], list[dict]]:
         return ([text], []) if text else ([], [])
 
     if role == "user":
-        return ([], [_message_item("user", extract_text(content))])
+        return ([], [{"role": "user", "content": _user_content_parts(content)}])
 
     if role == "assistant":
         tool_calls = message.get("tool_calls")
@@ -144,6 +189,34 @@ def _message_to_items(message: dict) -> tuple[list[str], list[dict]]:
         )
 
     return [], []
+
+
+def _translate_tool_choice(value):
+    if (
+        isinstance(value, dict)
+        and value.get("type") == "function"
+        and isinstance(value.get("function"), dict)
+    ):
+        name = value["function"].get("name")
+        if isinstance(name, str) and name:
+            return {"type": "function", "name": name}
+    return value
+
+
+def _translate_response_format(value) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    fmt_type = value.get("type")
+    if fmt_type in ("text", "json_object"):
+        return {"format": {"type": fmt_type}}
+    if fmt_type == "json_schema" and isinstance(value.get("json_schema"), dict):
+        schema_spec = value["json_schema"]
+        fmt: dict = {"type": "json_schema"}
+        for field in ("name", "description", "schema", "strict"):
+            if field in schema_spec:
+                fmt[field] = schema_spec[field]
+        return {"format": fmt}
+    return None
 
 
 def translate_chat_request(body: dict) -> dict:
@@ -176,12 +249,22 @@ def translate_chat_request(body: dict) -> dict:
     for key in (
         "temperature",
         "top_p",
-        "tool_choice",
         "parallel_tool_calls",
         "stream",
     ):
         if key in body:
             responses_body[key] = body[key]
+
+    if "tool_choice" in body:
+        responses_body["tool_choice"] = _translate_tool_choice(body["tool_choice"])
+
+    reasoning_effort = body.get("reasoning_effort")
+    if isinstance(reasoning_effort, str) and reasoning_effort.strip():
+        responses_body["reasoning"] = {"effort": reasoning_effort.strip()}
+
+    text_format = _translate_response_format(body.get("response_format"))
+    if text_format is not None:
+        responses_body["text"] = text_format
 
     chat_tools = body.get("tools")
     if isinstance(chat_tools, list):
@@ -372,11 +455,17 @@ class ChatStreamState:
             nested = data
         if self.function_called:
             return "tool_calls"
+        status = nested.get("status")
+        if status == "failed":
+            return "error"
         incomplete = nested.get("incomplete_details")
         if isinstance(incomplete, dict):
-            if incomplete.get("reason") == "max_output_tokens":
+            reason = incomplete.get("reason")
+            if reason == "content_filter":
+                return "content_filter"
+            if reason == "max_output_tokens":
                 return "length"
-        if nested.get("status") == "incomplete":
+        if status == "incomplete":
             return "length"
         return "stop"
 
@@ -391,6 +480,14 @@ class ChatStreamState:
             return []
         delta = self._delta()
         delta["content"] = text
+        return [self.build_chunk(delta)]
+
+    def _refusal_chunk(self, event: dict) -> list[dict]:
+        text = event.get("delta")
+        if not isinstance(text, str):
+            return []
+        delta = self._delta()
+        delta["refusal"] = text
         return [self.build_chunk(delta)]
 
     def _output_item_chunk(self, event: dict) -> list[dict]:
@@ -445,13 +542,18 @@ class ChatStreamState:
         self.update_metadata(event)
         if event_type == "response.output_text.delta":
             return self._output_text_chunk(event)
+        if event_type == "response.refusal.delta":
+            return self._refusal_chunk(event)
         if event_type == "response.output_item.added":
             return self._output_item_chunk(event)
         if event_type == "response.function_call_arguments.delta":
             return self._arguments_chunk(event)
-        if event_type == "response.completed":
+        if event_type in ("response.completed", "response.incomplete"):
             self.update_metadata(event)
             return [self._completed_chunk(self._finish_reason(event))]
+        if event_type == "response.failed":
+            self.update_metadata(event)
+            return [self._completed_chunk("error")]
         return []
 
 

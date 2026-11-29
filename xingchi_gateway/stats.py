@@ -52,22 +52,23 @@ def record(config, entry: dict) -> None:
 def _entries(path: str) -> list[dict]:
     if not path:
         return []
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            lines = handle.readlines()
-    except (FileNotFoundError, OSError, UnicodeDecodeError):
-        return []
     entries = []
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
+    for candidate in (path + ".1", path):
         try:
-            value = json.loads(line)
-        except json.JSONDecodeError:
+            with open(candidate, "r", encoding="utf-8") as handle:
+                lines = handle.readlines()
+        except (FileNotFoundError, OSError, UnicodeDecodeError):
             continue
-        if isinstance(value, dict):
-            entries.append(value)
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                value = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(value, dict):
+                entries.append(value)
     return entries
 
 def _entry_date(entry: dict) -> date | None:

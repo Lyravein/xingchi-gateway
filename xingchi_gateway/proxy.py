@@ -11,9 +11,9 @@ import http.client
 import json
 import time
 
-from . import debugdump, stats
+from . import compaction, debugdump, stats
 from .config import DEFAULT_MODEL
-from .server import close_quietly, sanitize_json_body
+from .handler_io import RequestBodyTooLarge, close_quietly, sanitize_json_body
 from .translate import (
     ChatStreamState,
     strip_instructions,
@@ -74,34 +74,123 @@ class RequestTrace:
 class ProxyMixin:
     """Potongan handler yang berbicara ke upstream."""
 
-    def proxy_models(self, api_key: str | None = None) -> None:
-        try:
-            response = request_upstream(
-                self.config, "GET", "/v1/models", api_key=api_key
-            )
-        except UpstreamFailure as failure:
-            if failure.error_type == "upstream_error":
+    def _resolve_candidates(
+        self, api_key: str | None = None, candidates: list[dict] | None = None
+    ) -> list[dict] | None:
+        if candidates:
+            return candidates
+        if isinstance(api_key, str) and api_key:
+            return [{"id": "", "secret": api_key, "label": ""}]
+        env_key = getattr(self.config, "api_key", "")
+        if isinstance(env_key, str) and env_key:
+            return [{"id": "", "secret": env_key, "label": "env"}]
+        self.send_error_body(
+            503,
+            "key_store",
+            "no_upstream_key",
+            "No upstream key configured",
+        )
+        return None
+
+    def _failover_cooldown(self, status: int) -> float | None:
+        if status == 429:
+            return self.config.key_cooldown_seconds
+        if status in (401, 403):
+            return max(self.config.key_cooldown_seconds, 300.0)
+        return None
+
+    def _mark_key_healthy(self, candidate: dict) -> None:
+        key_id = candidate.get("id")
+        keystore = getattr(self.server, "keystore", None)
+        if key_id and keystore is not None:
+            keystore.mark_key_healthy(key_id)
+
+    def _mark_key_failed(self, candidate: dict, cooldown: float) -> None:
+        key_id = candidate.get("id")
+        keystore = getattr(self.server, "keystore", None)
+        if key_id and keystore is not None:
+            keystore.mark_key_failed(key_id, cooldown)
+
+    def open_with_failover(
+        self,
+        method: str,
+        path: str,
+        body: bytes | None,
+        candidates: list[dict],
+        trace: RequestTrace | None = None,
+    ):
+        """Buka upstream dengan failover key grup saat 429/401/403."""
+        last_failure = None
+        total = len(candidates)
+        for index, candidate in enumerate(candidates):
+            secret = candidate.get("secret", "")
+            if trace is not None:
+                label = candidate.get("label")
+                if isinstance(label, str) and label:
+                    trace.context["key_label"] = label
+                if body is not None:
+                    self.dump_upstream(trace, secret, path, body)
+            try:
+                response = request_upstream(
+                    self.config, method, path, body, api_key=secret
+                )
+                status = response.status
+                content_type = response.headers.get(
+                    "Content-Type", "application/json"
+                )
+                if status < 400:
+                    self._mark_key_healthy(candidate)
+                    return response, status, content_type, None
+                try:
+                    error_body = response.read()
+                except _READ_ERRORS:
+                    error_body = b""
+                response.close()
+                message, code = parse_error_body(error_body)
+                failure = UpstreamFailure(status, code, message)
+            except UpstreamFailure as exc:
+                failure = exc
+            except _READ_ERRORS:
+                failure = UpstreamFailure(
+                    502,
+                    "upstream_unreachable",
+                    "Upstream unreachable",
+                    error_type="upstream_unreachable",
+                )
+
+            last_failure = failure
+            cooldown = self._failover_cooldown(failure.status)
+            if cooldown is not None:
+                self._mark_key_failed(candidate, cooldown)
+                if index + 1 < total:
+                    continue
+            break
+
+        return None, None, None, last_failure
+
+    def proxy_models(
+        self, api_key: str | None = None, candidates: list[dict] | None = None
+    ) -> None:
+        resolved = self._resolve_candidates(api_key, candidates)
+        if resolved is None:
+            return
+        response, status, content_type, failure = self.open_with_failover(
+            "GET", "/v1/models", None, resolved
+        )
+        if response is None:
+            if failure is not None and failure.error_type == "upstream_error":
                 self.send_failure(failure)
                 return
             self.send_json(502, MODELS_FALLBACK)
             return
 
         try:
-            status = response.status
             body = response.read()
-            content_type = response.headers.get(
-                "Content-Type", "application/json"
-            )
         except _READ_ERRORS:
             self.send_network_error()
             return
         finally:
             close_quietly(response)
-
-        if status >= 400:
-            message, code = parse_error_body(body)
-            self.send_error_body(status, "upstream_error", code, message)
-            return
 
         self.send_raw(status, content_type, body)
 
@@ -174,7 +263,7 @@ class ProxyMixin:
 
     def dump_response(
         self, trace: RequestTrace, body=None, stream: bool = False,
-        truncated: bool = False,
+        truncated: bool = False, status: int | None = None,
     ) -> None:
         if not trace.dump_id:
             return
@@ -185,7 +274,11 @@ class ProxyMixin:
             "ts": debugdump.utc_now(),
             "route": trace.context["route"],
             "endpoint": trace.context["endpoint"],
-            "status": getattr(self, "_response_status", None),
+            "status": (
+                status
+                if status is not None
+                else getattr(self, "_response_status", None)
+            ),
             "stream": stream,
             "body": body,
         }
@@ -212,53 +305,81 @@ class ProxyMixin:
                 usage, "input_tokens", "output_tokens"
             )
 
-    def open_checked(
+    def _open_compacted(
         self,
-        method: str,
-        path: str,
-        body: bytes | None,
-        api_key: str | None = None,
+        payload_obj: dict,
+        raw_fallback: bytes | None,
+        candidates: list[dict],
+        trace: RequestTrace,
     ):
-        """Buka upstream dan buang respons error >=400 jadi UpstreamFailure."""
-        try:
-            response = request_upstream(
-                self.config, method, path, body, api_key=api_key
-            )
-            status = response.status
-            content_type = response.headers.get(
-                "Content-Type", "application/json"
-            )
-            if status < 400:
-                return response, status, content_type
-            try:
-                error_body = response.read()
-            except _READ_ERRORS:
-                error_body = b""
-            response.close()
-        except UpstreamFailure as failure:
-            self.send_failure(failure)
-            return None, None, None
-        except _READ_ERRORS:
-            self.send_network_error()
-            return None, None, None
+        """Kompakasi proaktif payload Responses lalu buka upstream (plus 1x retry 400)."""
+        compacted, folded = compaction.compact_responses_body(
+            payload_obj,
+            max_items=self.config.max_input_items,
+            mode=self.config.input_compact_mode,
+            tool_max_chars=self.config.compact_tool_max_chars,
+        )
+        if folded > 0 or raw_fallback is None:
+            upstream_body = json.dumps(
+                compacted, ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8")
+        else:
+            upstream_body = raw_fallback
 
-        message, code = parse_error_body(error_body)
-        self.send_error_body(status, "upstream_error", code, message)
-        return None, None, None
+        trace.started = time.monotonic()
+        response, status, content_type, failure = self.open_with_failover(
+            "POST", "/v1/responses", upstream_body, candidates, trace=trace
+        )
+        if (
+            response is None
+            and failure is not None
+            and self.config.input_compact_mode != "off"
+            and compaction.is_input_limit_error(
+                failure.status, failure.code, failure.message
+            )
+            and isinstance(compacted.get("input"), list)
+            and len(compacted["input"]) > 10
+        ):
+            tighter_limit = max(10, len(compacted["input"]) // 2)
+            retried, folded2 = compaction.compact_responses_body(
+                compacted,
+                max_items=tighter_limit,
+                mode=self.config.input_compact_mode,
+                tool_max_chars=self.config.compact_tool_max_chars,
+            )
+            if folded2 > 0:
+                retry_body = json.dumps(
+                    retried, ensure_ascii=False, separators=(",", ":")
+                ).encode("utf-8")
+                response, status, content_type, failure = self.open_with_failover(
+                    "POST", "/v1/responses", retry_body, candidates, trace=trace
+                )
+        return response, status, content_type, failure
 
-    def proxy_responses(self, api_key: str | None = None) -> None:
+    def proxy_responses(
+        self, api_key: str | None = None, candidates: list[dict] | None = None
+    ) -> None:
         trace = self.start_trace("responses")
         try:
-            self.forward_responses(trace, api_key)
+            self.forward_responses(trace, api_key, candidates)
         finally:
             self.finish_trace(trace)
 
     def forward_responses(
-        self, trace: RequestTrace, api_key: str | None = None
+        self,
+        trace: RequestTrace,
+        api_key: str | None = None,
+        candidates: list[dict] | None = None,
     ) -> None:
-        raw_body = self.read_request_body()
+        try:
+            raw_body = self.read_request_body()
+        except RequestBodyTooLarge:
+            self.send_payload_too_large()
+            self.dump_response(trace)
+            return
+
         parsed, valid = self.parse_json_body(raw_body)
-        if not valid:
+        if not valid or parsed is None:
             self.send_invalid_json()
             self.dump_response(trace)
             return
@@ -267,15 +388,22 @@ class ProxyMixin:
         trace.model = model if isinstance(model, str) else ""
         self.dump_inbound(trace, raw_body)
 
-        trace.started = time.monotonic()
-        response, status, content_type = self.open_checked(
-            "POST", "/v1/responses", raw_body, api_key=api_key
-        )
-        if response is None:
+        resolved = self._resolve_candidates(api_key, candidates)
+        if resolved is None:
             self.dump_response(trace)
             return
 
-        self.dump_upstream(trace, api_key, "/v1/responses", raw_body)
+        response, status, content_type, failure = self._open_compacted(
+            parsed, raw_body, resolved, trace
+        )
+        if response is None:
+            if failure is not None:
+                self.dump_response(trace, status=failure.status)
+                self.send_failure(failure)
+            else:
+                self.dump_response(trace, status=502)
+                self.send_network_error()
+            return
 
         try:
             if "text/event-stream" in content_type.lower():
@@ -342,17 +470,28 @@ class ProxyMixin:
             if trace is not None:
                 self.dump_response(trace, stream=True)
 
-    def proxy_chat_completions(self, api_key: str | None = None) -> None:
+    def proxy_chat_completions(
+        self, api_key: str | None = None, candidates: list[dict] | None = None
+    ) -> None:
         trace = self.start_trace("chat")
         try:
-            self.forward_chat_completions(trace, api_key)
+            self.forward_chat_completions(trace, api_key, candidates)
         finally:
             self.finish_trace(trace)
 
     def forward_chat_completions(
-        self, trace: RequestTrace, api_key: str | None = None
+        self,
+        trace: RequestTrace,
+        api_key: str | None = None,
+        candidates: list[dict] | None = None,
     ) -> None:
-        raw_body = self.read_request_body()
+        try:
+            raw_body = self.read_request_body()
+        except RequestBodyTooLarge:
+            self.send_payload_too_large()
+            self.dump_response(trace)
+            return
+
         body, valid = self.parse_json_body(raw_body)
         if not valid or body is None:
             self.send_invalid_json()
@@ -363,20 +502,23 @@ class ProxyMixin:
         trace.model = model if isinstance(model, str) else ""
         self.dump_inbound(trace, raw_body)
 
-        responses_body = translate_chat_request(body)
-        upstream_body = json.dumps(
-            responses_body, ensure_ascii=False, separators=(",", ":")
-        ).encode("utf-8")
-
-        trace.started = time.monotonic()
-        response, _, _ = self.open_checked(
-            "POST", "/v1/responses", upstream_body, api_key=api_key
-        )
-        if response is None:
+        resolved = self._resolve_candidates(api_key, candidates)
+        if resolved is None:
             self.dump_response(trace)
             return
 
-        self.dump_upstream(trace, api_key, "/v1/responses", upstream_body)
+        responses_body = translate_chat_request(body)
+        response, _, _, failure = self._open_compacted(
+            responses_body, None, resolved, trace
+        )
+        if response is None:
+            if failure is not None:
+                self.dump_response(trace, status=failure.status)
+                self.send_failure(failure)
+            else:
+                self.dump_response(trace, status=502)
+                self.send_network_error()
+            return
 
         if responses_body.get("stream") is True:
             trace.stream = True
@@ -448,11 +590,14 @@ class ProxyMixin:
                         break
                 if disconnected:
                     break
-                if event_name == "response.completed" or event.get(
-                    "type"
-                ) == "response.completed":
+                event_type = event_name or event.get("type")
+                if event_type in (
+                    "response.completed",
+                    "response.incomplete",
+                    "response.failed",
+                ):
                     sent_completed = True
-                    if trace is not None:
+                    if trace is not None and event_type != "response.failed":
                         self.capture_stream_usage(trace, event)
                     if not self.write_done():
                         disconnected = True

@@ -7,7 +7,6 @@ Tidak menulis body/SSE dan tidak memanggil upstream secara langsung.
 from __future__ import annotations
 
 import hmac
-import json
 import sys
 import time
 from dataclasses import replace
@@ -21,39 +20,15 @@ from .config import (
     config_from_env,
     load_dotenv,
 )
+from .handler_io import HandlerIO, close_quietly, sanitize_json_body
 from .keystore import KeyStore
-from .translate import strip_instructions
+from .proxy import ProxyMixin
 
 HEALTH_PAYLOAD = {
     "service": "xingchi-gateway",
     "status": "ok",
     "model": DEFAULT_MODEL,
 }
-
-def close_quietly(response) -> None:
-    try:
-        response.close()
-    except Exception:
-        pass
-
-
-def sanitize_json_body(body: bytes, content_type: str) -> bytes:
-    """Buang instructions dari body JSON upstream; biarkan selain JSON apa adanya."""
-    if "application/json" not in content_type.lower():
-        return body
-    try:
-        parsed = json.loads(body.decode("utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return body
-    return json.dumps(
-        strip_instructions(parsed),
-        ensure_ascii=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
-
-# Impor mixin setelah helper: proxy memakai close_quietly/sanitize_json_body.
-from .handler_io import HandlerIO  # noqa: E402
-from .proxy import ProxyMixin  # noqa: E402
 
 
 class GatewayServer(ThreadingHTTPServer):
@@ -171,11 +146,11 @@ class GatewayHandler(HandlerIO, ProxyMixin, BaseHTTPRequestHandler):
     def do_GET(self):
         if handle_admin(self, self.server.keystore):
             return
-        if not self.require_gateway_key():
-            return
         path = self.request_path()
         if path in ("/", "/healthz"):
             self.send_json(200, HEALTH_PAYLOAD)
+            return
+        if not self.require_gateway_key():
             return
         if path == "/v1/models":
             self.proxy_models()
@@ -187,11 +162,11 @@ class GatewayHandler(HandlerIO, ProxyMixin, BaseHTTPRequestHandler):
             if not group:
                 self.send_not_found()
                 return
-            key = self.group_key(slug)
-            if not key:
+            candidates = self.server.keystore.select_candidates(slug)
+            if not candidates:
                 self.send_no_group_key()
                 return
-            self.proxy_models(key)
+            self.proxy_models(candidates=candidates)
             return
         self.send_not_found()
 
@@ -219,29 +194,29 @@ class GatewayHandler(HandlerIO, ProxyMixin, BaseHTTPRequestHandler):
             if group.get("protocol") != "responses":
                 self.send_protocol_not_implemented()
                 return
-            entry = self.group_key_entry(slug)
-            if not entry:
+            candidates = self.server.keystore.select_candidates(slug)
+            if not candidates:
                 self.send_no_group_key()
                 return
-            label = entry.get("label")
+            label = candidates[0].get("label")
             kind = "responses" if endpoint == "/v1/responses" else "chat"
             self.set_proxy_context(
                 slug, label if isinstance(label, str) else "", kind
             )
             if kind == "responses":
-                self.proxy_responses(entry["secret"])
+                self.proxy_responses(candidates=candidates)
             else:
-                self.proxy_chat_completions(entry["secret"])
+                self.proxy_chat_completions(candidates=candidates)
             return
         self.send_not_found()
 
     def do_HEAD(self):
         if handle_admin(self, self.server.keystore):
             return
-        if not self.require_gateway_key():
-            return
         if self.request_path() in ("/", "/healthz"):
             self.send_json(200, HEALTH_PAYLOAD)
+            return
+        if not self.require_gateway_key():
             return
         self.send_not_found()
 

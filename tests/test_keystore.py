@@ -62,3 +62,21 @@ class KeystoreTests(GatewayTestCase):
             store.select_key("gpt")["id"],
         ]
         self.assertEqual(picked, [first["id"], second["id"]])
+
+    def test_43_keystore_cooldown_orders_healthy_first(self):
+        store = KeyStore(os.path.join(self.keys_dir.name, "cooldown.json"))
+        store.add_group("gpt", "GPT", "responses")
+        first = store.add_key("gpt", "test-key-1", "satu")
+        second = store.add_key("gpt", "test-key-2", "dua")
+
+        store.mark_key_failed(first["id"], 30.0)
+        candidates = store.select_candidates("gpt")
+        self.assertEqual([c["id"] for c in candidates], [second["id"], first["id"]])
+
+        groups = store.list_groups()
+        cd_map = {k["id"]: k.get("cooldown_remaining_s", 0) for k in groups[0]["keys"]}
+        self.assertGreater(cd_map[first["id"]], 0)
+        self.assertEqual(cd_map[second["id"]], 0)
+
+        store.mark_key_healthy(first["id"])
+        self.assertEqual(store.cooldown_remaining(first["id"]), 0)

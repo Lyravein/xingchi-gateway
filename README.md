@@ -52,6 +52,29 @@ Format file `GATEWAY_KEYS_FILE` berisi grup, slug, protokol, dan daftar key.
 Secret key hanya disimpan dengan permission `0600`; GUI hanya menampilkan 4
 karakter terakhir. Jaga `GATEWAY_ADMIN_TOKEN` dan jangan commit file key JSON.
 
+Jika sebuah grup memiliki beberapa key dan salah satu terkena `429` atau
+`401`/`403`, gateway otomatis melakukan failover ke key sehat berikutnya di
+grup yang sama dan menaruh key bermasalah dalam masa cooldown
+(`GATEWAY_KEY_COOLDOWN_SECONDS`, default `60` detik untuk `429`).
+
+## Menembus batas 100 pesan (Smart Folding)
+
+Upstream menolak request dengan `400` ketika array `input` melewati batas
+jumlah pesan (umumnya 100 item, terutama pada sesi agent dengan banyak tool
+call). Gateway menanganinya di `/v1/chat/completions`, `/v1/responses`, serta
+seluruh rute grup:
+
+- `GATEWAY_INPUT_COMPACT_MODE=fold` (default): item percakapan lama dilipat
+  menjadi 1 pesan transcript terstruktur agar konteks awal tetap terbaca,
+  sedangkan item terbaru (termasuk pasangan `function_call` dan
+  `function_call_output`) dipertahankan utuh. Mode lain: `drop` (buang history
+  terlama) atau `off` (nonaktif).
+- `GATEWAY_MAX_INPUT_ITEMS=90` (default): batas aman proaktif di bawah 100.
+  Jika upstream tetap membalas `400` karena batas lebih ketat, gateway otomatis
+  retry 1x dengan lipatan lebih rapat.
+- `GATEWAY_COMPACT_TOOL_MAX_CHARS=4000` (default): memotong bagian tengah
+  output tool yang sangat besar di history lama (`0` untuk menonaktifkan).
+
 ## Pasang di 9Router
 
 - Base URL: `http://127.0.0.1:8789/v1`

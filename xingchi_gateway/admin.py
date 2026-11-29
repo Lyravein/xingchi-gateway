@@ -14,6 +14,7 @@ from urllib.parse import unquote, urlsplit
 
 from . import stats
 from .config import DEFAULT_MODEL
+from .handler_io import RequestBodyTooLarge
 from .keystore import (
     RESERVED_SLUGS,
     KeyStore,
@@ -112,7 +113,11 @@ def handle_admin(handler, keystore: KeyStore) -> bool:
 
 
 def parse_admin_body(handler) -> dict | None:
-    body = handler.read_request_body()
+    try:
+        body = handler.read_request_body()
+    except RequestBodyTooLarge:
+        handler.send_payload_too_large()
+        return None
     try:
         value = json.loads(body.decode("utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError):
@@ -123,7 +128,8 @@ def parse_admin_body(handler) -> dict | None:
 def create_group(handler, keystore: KeyStore) -> None:
     value = parse_admin_body(handler)
     if value is None:
-        handler.send_invalid_json()
+        if getattr(handler, "_response_status", None) is None:
+            handler.send_invalid_json()
         return
     slug = value.get("slug")
     name = value.get("name")
@@ -207,7 +213,6 @@ def detect_protocol(handler, secret: str) -> tuple[str, bool]:
         ("messages", "/v1/messages", {"model": DEFAULT_MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}),
         ("chat", "/v1/chat/completions", {"model": DEFAULT_MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}),
     )
-    all_rejected = True
     for protocol, path, payload in probes:
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         try:
@@ -215,11 +220,14 @@ def detect_protocol(handler, secret: str) -> tuple[str, bool]:
                 handler.config, "POST", path, body, api_key=secret
             )
             response.close()
-            all_rejected = False
             return protocol, True
         except UpstreamFailure as failure:
+            if (
+                failure.error_type == "upstream_unreachable"
+                or failure.status >= 500
+            ):
+                return "responses", False
             if not validation_rejected(failure):
-                all_rejected = False
                 return protocol, True
     return "responses", False
 
@@ -231,7 +239,8 @@ def add_key(handler, keystore: KeyStore, slug: str) -> None:
         return
     value = parse_admin_body(handler)
     if value is None:
-        handler.send_invalid_json()
+        if getattr(handler, "_response_status", None) is None:
+            handler.send_invalid_json()
         return
     secret = value.get("secret")
     label = value.get("label", "")

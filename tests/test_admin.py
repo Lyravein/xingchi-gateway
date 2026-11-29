@@ -146,3 +146,19 @@ class AdminTests(GatewayTestCase):
         self.assertIn('id="groupResult"', page)
         self.assertIn("groupResult", script)
         self.assertIn("catch", script)
+
+    def test_47_detect_protocol_false_when_upstream_unreachable(self):
+        from xingchi_gateway.admin import detect_protocol
+        from xingchi_gateway.config import create_config
+
+        class DummyHandler:
+            config = create_config(
+                api_key="test-key",
+                base_url="http://127.0.0.1:1",
+                upstream_timeout=0.2,
+                keys_file=self.keys_path,
+            )
+
+        protocol, detected = detect_protocol(DummyHandler(), "test-key")
+        self.assertEqual(protocol, "responses")
+        self.assertFalse(detected)

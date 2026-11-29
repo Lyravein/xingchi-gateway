@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
 import tempfile
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -56,6 +58,7 @@ class KeyStore:
         self._data: dict = {"groups": []}
         self._signature: tuple[int, int] | None = None
         self._round_robin: dict[str, int] = {}
+        self._cooldowns: dict[str, float] = {}
 
     def _file_signature(self) -> tuple[int, int] | None:
         try:
@@ -123,22 +126,28 @@ class KeyStore:
             self._signature = self._file_signature()
 
     def list_groups(self) -> list[dict]:
-        data = self.load()
-        result = []
-        for group in data["groups"]:
-            if not isinstance(group, dict):
-                continue
-            result.append({
-                "slug": group.get("slug", ""),
-                "name": group.get("name", ""),
-                "protocol": group.get("protocol", "responses"),
-                "keys": [
-                    _masked_key(key)
-                    for key in group.get("keys", [])
-                    if isinstance(key, dict)
-                ],
-            })
-        return result
+        with self._lock:
+            data = self.load()
+            result = []
+            for group in data["groups"]:
+                if not isinstance(group, dict):
+                    continue
+                masked_keys = []
+                for key in group.get("keys", []):
+                    if not isinstance(key, dict):
+                        continue
+                    masked = _masked_key(key)
+                    remaining = self.cooldown_remaining(masked.get("id", ""))
+                    if remaining > 0:
+                        masked["cooldown_remaining_s"] = remaining
+                    masked_keys.append(masked)
+                result.append({
+                    "slug": group.get("slug", ""),
+                    "name": group.get("name", ""),
+                    "protocol": group.get("protocol", "responses"),
+                    "keys": masked_keys,
+                })
+            return result
 
     def get_group(self, slug: str) -> dict | None:
         data = self.load()
@@ -216,6 +225,7 @@ class KeyStore:
                     return False
                 group["keys"] = filtered
                 self.save(data)
+                self._cooldowns.pop(key_id, None)
                 return True
             return False
 
@@ -223,6 +233,13 @@ class KeyStore:
         with self._lock:
             data = self.load()
             groups = data["groups"]
+            removed_ids = [
+                key.get("id")
+                for group in groups
+                if isinstance(group, dict) and group.get("slug") == slug
+                for key in group.get("keys", [])
+                if isinstance(key, dict) and isinstance(key.get("id"), str)
+            ]
             filtered = [
                 group for group in groups
                 if not (isinstance(group, dict) and group.get("slug") == slug)
@@ -232,22 +249,79 @@ class KeyStore:
             data["groups"] = filtered
             self.save(data)
             self._round_robin.pop(slug, None)
+            for key_id in removed_ids:
+                self._cooldowns.pop(key_id, None)
             return True
 
-    def select_key(self, slug: str) -> dict | None:
+    def mark_key_failed(self, key_id: str, cooldown_seconds: float) -> None:
+        if not key_id or cooldown_seconds <= 0:
+            return
+        until = time.monotonic() + cooldown_seconds
+        with self._lock:
+            previous = self._cooldowns.get(key_id, 0.0)
+            if until > previous:
+                self._cooldowns[key_id] = until
+
+    def mark_key_healthy(self, key_id: str) -> None:
+        if not key_id:
+            return
+        with self._lock:
+            self._cooldowns.pop(key_id, None)
+
+    def cooldown_remaining(self, key_id: str) -> int:
+        if not key_id:
+            return 0
+        now = time.monotonic()
+        with self._lock:
+            until = self._cooldowns.get(key_id)
+            if until is None:
+                return 0
+            remaining = until - now
+            if remaining <= 0:
+                self._cooldowns.pop(key_id, None)
+                return 0
+            return math.ceil(remaining)
+
+    def select_candidates(self, slug: str) -> list[dict]:
         with self._lock:
             group = self.get_group(slug)
             if not group:
-                return None
+                return []
             keys = group.get("keys")
             if not isinstance(keys, list) or not keys:
-                return None
-            usable = [key for key in keys if isinstance(key, dict)]
+                return []
+            usable = [
+                key
+                for key in keys
+                if isinstance(key, dict)
+                and isinstance(key.get("secret"), str)
+                and key.get("secret")
+            ]
             if not usable:
-                return None
-            index = self._round_robin.get(slug, 0) % len(usable)
-            self._round_robin[slug] = index + 1
-            return copy.deepcopy(usable[index])
+                return []
+            start = self._round_robin.get(slug, 0) % len(usable)
+            self._round_robin[slug] = start + 1
+            rotated = usable[start:] + usable[:start]
+
+            now = time.monotonic()
+            healthy = []
+            cooling = []
+            for key in rotated:
+                key_id = key.get("id", "")
+                until = self._cooldowns.get(key_id) if isinstance(key_id, str) else None
+                if until is not None and until > now:
+                    cooling.append((until, key))
+                else:
+                    if until is not None and isinstance(key_id, str):
+                        self._cooldowns.pop(key_id, None)
+                    healthy.append(key)
+            cooling.sort(key=lambda pair: pair[0])
+            ordered = healthy + [pair[1] for pair in cooling]
+            return [copy.deepcopy(key) for key in ordered]
+
+    def select_key(self, slug: str) -> dict | None:
+        candidates = self.select_candidates(slug)
+        return candidates[0] if candidates else None
 
 
 def load_keys(path: str = "keys.json") -> dict:
