@@ -4,11 +4,28 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from xingchi_gateway.compaction import compact_input_items, is_input_limit_error
+from xingchi_gateway.compaction import (
+    compact_input_items,
+    is_agent_payload,
+    is_input_limit_error,
+)
 from xingchi_gateway.config import DEFAULT_USER_AGENT, create_config
 from xingchi_gateway.server import create_server
 
 from .helpers import GATEWAY_KEY, UPSTREAM_KEY, GatewayTestCase
+
+TURN_LIMIT_ERROR = {
+    "error": {
+        "code": "session_turn_limit_exceeded",
+        "message": (
+            "当前会话模型已回复 100 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，"
+            "或输入 /new 新开会话；其他客户端请新建对话。"
+            "This conversation has reached 100 model turns. Run /compact to continue "
+            "with a summarized context, or /new to start a new session."
+        ),
+        "type": "invalid_request_error",
+    }
+}
 
 
 def _build_chat_history(turns: int) -> list[dict]:
@@ -99,7 +116,11 @@ class CompactionTests(GatewayTestCase):
         status, _, _ = self.request(
             "POST",
             "/v1/responses",
-            {"model": "gpt-6.1-sol", "input": items},
+            {
+                "model": "gpt-6.1-sol",
+                "input": items,
+                "tools": [{"type": "function", "name": "ls"}],
+            },
         )
         self.assertEqual(status, 200)
         sent = json.loads(self.upstream.requests[-1]["body"].decode("utf-8"))
@@ -152,14 +173,7 @@ class CompactionTests(GatewayTestCase):
                 items = payload.get("input", [])
                 seen_lengths.append(len(items))
                 if len(items) > 50:
-                    body = json.dumps(
-                        {
-                            "error": {
-                                "message": "input length exceeds maximum 50 messages",
-                                "code": "too_many_messages",
-                            }
-                        }
-                    ).encode("utf-8")
+                    body = json.dumps(TURN_LIMIT_ERROR).encode("utf-8")
                     status = 400
                 else:
                     body = json.dumps(
@@ -202,11 +216,187 @@ class CompactionTests(GatewayTestCase):
             self.assertEqual(seen_lengths[0], 80)
             self.assertLessEqual(seen_lengths[1], 40)
             self.assertTrue(
-                is_input_limit_error(400, "too_many_messages", "maximum 50 messages")
+                is_input_limit_error(400, "session_turn_limit_exceeded", "")
             )
-            self.assertFalse(is_input_limit_error(400, "invalid_json", "Bad JSON"))
+            self.assertTrue(
+                is_input_limit_error(
+                    400,
+                    "other_code",
+                    "This conversation has reached 100 model turns.",
+                )
+            )
+            self.assertTrue(
+                is_input_limit_error(
+                    400,
+                    "other_code",
+                    "当前会话模型已回复 100 轮，达到上限。",
+                )
+            )
+            self.assertFalse(
+                is_input_limit_error(
+                    400,
+                    "invalid_request_error",
+                    "input length exceeds maximum 100 messages",
+                )
+            )
+            self.assertFalse(
+                is_input_limit_error(500, "session_turn_limit_exceeded", "model turns")
+            )
         finally:
             self.stop_admin_server(server, thread)
             strict_upstream.shutdown()
             strict_upstream.server_close()
             strict_thread.join(timeout=2)
+
+    def test_48_plain_chat_not_compacted_proactively_but_retries_on_turn_limit(self):
+        self.assertFalse(is_agent_payload({"input": _build_responses_items(10)}))
+        self.assertTrue(
+            is_agent_payload(
+                {"input": _build_responses_items(10), "tools": [{"type": "function"}]}
+            )
+        )
+        self.assertTrue(
+            is_agent_payload(
+                {"input": [{"type": "function_call", "call_id": "c1", "name": "ls"}]}
+            )
+        )
+
+        # Tanpa tools/function_call: tidak dilipat proaktif
+        self.upstream.fixture["responses_payload"] = {
+            "id": "resp_plain",
+            "output": [],
+            "usage": {},
+        }
+        plain_messages = [
+            {"role": "user" if i % 2 == 0 else "assistant", "content": f"Msg {i}"}
+            for i in range(115)
+        ]
+        status, _, _ = self.post_chat(
+            {"model": "gpt-6.1-sol", "messages": plain_messages}
+        )
+        self.assertEqual(status, 200)
+        sent = json.loads(self.upstream.requests[-1]["body"].decode("utf-8"))
+        self.assertEqual(len(sent["input"]), 115)
+
+        # Namun jika upstream membalas TURN_LIMIT_ERROR, gateway retry 1x
+        seen_lengths = []
+
+        class TurnLimitHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length else b"{}"
+                items = json.loads(raw.decode("utf-8")).get("input", [])
+                seen_lengths.append(len(items))
+                if len(items) > 100:
+                    status_code = 400
+                    body = json.dumps(TURN_LIMIT_ERROR).encode("utf-8")
+                else:
+                    status_code = 200
+                    body = json.dumps(
+                        {"id": "resp_retry_ok", "output": [], "usage": {}}
+                    ).encode("utf-8")
+                self.close_connection = True
+                self.send_response(status_code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+        up = ThreadingHTTPServer(("127.0.0.1", 0), TurnLimitHandler)
+        up_thread = threading.Thread(target=up.serve_forever, daemon=True)
+        up_thread.start()
+        host, port = up.server_address
+        config = create_config(
+            api_key=UPSTREAM_KEY,
+            base_url=f"http://{host}:{port}",
+            user_agent=DEFAULT_USER_AGENT,
+            gateway_api_key=GATEWAY_KEY,
+            keys_file=self.keys_path,
+            max_input_items=90,
+        )
+        server = create_server(config, port=0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            status, _ = self.request_port(
+                server.server_address[1],
+                "POST",
+                "/v1/chat/completions",
+                {"model": "gpt-6.1-sol", "messages": plain_messages},
+                authorization=GATEWAY_KEY,
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(len(seen_lengths), 2)
+            self.assertEqual(seen_lengths[0], 115)
+            self.assertLessEqual(seen_lengths[1], 90)
+        finally:
+            self.stop_admin_server(server, thread)
+            up.shutdown()
+            up.server_close()
+            up_thread.join(timeout=2)
+
+    def test_49_unrelated_400_with_length_and_input_does_not_retry(self):
+        seen_lengths = []
+
+        class Unrelated400Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length else b"{}"
+                items = json.loads(raw.decode("utf-8")).get("input", [])
+                seen_lengths.append(len(items))
+                body = json.dumps(
+                    {
+                        "error": {
+                            "code": "invalid_request_error",
+                            "message": "input length exceeds 100 characters",
+                        }
+                    }
+                ).encode("utf-8")
+                self.close_connection = True
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+        up = ThreadingHTTPServer(("127.0.0.1", 0), Unrelated400Handler)
+        up_thread = threading.Thread(target=up.serve_forever, daemon=True)
+        up_thread.start()
+        host, port = up.server_address
+        config = create_config(
+            api_key=UPSTREAM_KEY,
+            base_url=f"http://{host}:{port}",
+            user_agent=DEFAULT_USER_AGENT,
+            gateway_api_key=GATEWAY_KEY,
+            keys_file=self.keys_path,
+        )
+        server = create_server(config, port=0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            status, _ = self.request_port(
+                server.server_address[1],
+                "POST",
+                "/v1/responses",
+                {"model": "gpt-6.1-sol", "input": _build_responses_items(80)},
+                authorization=GATEWAY_KEY,
+            )
+            self.assertEqual(status, 400)
+            self.assertEqual(seen_lengths, [80])
+        finally:
+            self.stop_admin_server(server, thread)
+            up.shutdown()
+            up.server_close()
+            up_thread.join(timeout=2)

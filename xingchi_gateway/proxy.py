@@ -95,7 +95,7 @@ class ProxyMixin:
     def _failover_cooldown(self, status: int) -> float | None:
         if status == 429:
             return self.config.key_cooldown_seconds
-        if status in (401, 403):
+        if status == 401:
             return max(self.config.key_cooldown_seconds, 300.0)
         return None
 
@@ -312,13 +312,17 @@ class ProxyMixin:
         candidates: list[dict],
         trace: RequestTrace,
     ):
-        """Kompakasi proaktif payload Responses lalu buka upstream (plus 1x retry 400)."""
-        compacted, folded = compaction.compact_responses_body(
-            payload_obj,
-            max_items=self.config.max_input_items,
-            mode=self.config.input_compact_mode,
-            tool_max_chars=self.config.compact_tool_max_chars,
-        )
+        """Kompakasi proaktif untuk payload agent, plus 1x retry saat 400 batas sesi."""
+        if compaction.is_agent_payload(payload_obj):
+            compacted, folded = compaction.compact_responses_body(
+                payload_obj,
+                max_items=self.config.max_input_items,
+                mode=self.config.input_compact_mode,
+                tool_max_chars=self.config.compact_tool_max_chars,
+            )
+        else:
+            compacted, folded = payload_obj, 0
+
         if folded > 0 or raw_fallback is None:
             upstream_body = json.dumps(
                 compacted, ensure_ascii=False, separators=(",", ":")
@@ -340,7 +344,12 @@ class ProxyMixin:
             and isinstance(compacted.get("input"), list)
             and len(compacted["input"]) > 10
         ):
-            tighter_limit = max(10, len(compacted["input"]) // 2)
+            half = max(10, len(compacted["input"]) // 2)
+            tighter_limit = (
+                min(self.config.max_input_items, half)
+                if self.config.max_input_items > 0
+                else half
+            )
             retried, folded2 = compaction.compact_responses_body(
                 compacted,
                 max_items=tighter_limit,

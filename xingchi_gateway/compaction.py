@@ -8,28 +8,33 @@ from __future__ import annotations
 
 import json
 
-_SUBJECT_WORDS = ("message", "messages", "input", "item", "items", "history")
-_LIMIT_WORDS = (
-    "limit",
-    "max",
-    "maximum",
-    "exceed",
-    "too many",
-    "length",
-    "100",
-    "at most",
-    "more than",
-)
-
 
 def is_input_limit_error(status: int, code: object, message: str) -> bool:
-    """Deteksi respons 400 upstream akibat jumlah pesan/input melebihi batas."""
+    """Deteksi respons 400 upstream akibat batas giliran sesi tercapai."""
     if status != 400:
         return False
-    text = f"{code or ''} {message or ''}".lower()
-    return any(word in text for word in _SUBJECT_WORDS) and any(
-        word in text for word in _LIMIT_WORDS
-    )
+    if code == "session_turn_limit_exceeded":
+        return True
+    text = message if isinstance(message, str) else ""
+    return "model turns" in text.lower() or "达到上限" in text
+
+
+def is_agent_payload(body: dict) -> bool:
+    """True bila payload membawa tools atau item function_call."""
+    if not isinstance(body, dict):
+        return False
+    tools = body.get("tools")
+    if isinstance(tools, list) and len(tools) > 0:
+        return True
+    items = body.get("input")
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict) and item.get("type") in (
+                "function_call",
+                "function_call_output",
+            ):
+                return True
+    return False
 
 
 def _clamp_middle(text: str, max_chars: int) -> str:
