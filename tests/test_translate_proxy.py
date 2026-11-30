@@ -681,3 +681,36 @@ class TranslateProxyTests(GatewayTestCase):
             self.assertEqual(status, 413)
         finally:
             self.stop_admin_server(server, thread)
+
+    def test_63_prompt_cache_key_deterministic_and_explicit_override(self):
+        from xingchi_gateway.translate import translate_chat_request
+
+        req_turn_1 = {
+            "model": "gpt-6.1-sol",
+            "messages": [
+                {"role": "system", "content": "System prompt stabil"},
+                {"role": "user", "content": "Tolong cek file main.py"},
+            ],
+        }
+        req_turn_2 = {
+            "model": "gpt-6.1-sol",
+            "messages": [
+                {"role": "system", "content": "System prompt stabil"},
+                {"role": "user", "content": "Tolong cek file main.py"},
+                {"role": "assistant", "content": "Baik"},
+                {"role": "user", "content": "Lanjutkan"},
+            ],
+        }
+        t1 = translate_chat_request(req_turn_1)
+        t2 = translate_chat_request(req_turn_2)
+        self.assertTrue(t1["prompt_cache_key"].startswith("xc_"))
+        self.assertEqual(t1["prompt_cache_key"], t2["prompt_cache_key"])
+
+        t_explicit = translate_chat_request(
+            {
+                "model": "gpt-6.1-sol",
+                "messages": [{"role": "user", "content": "Halo"}],
+                "prompt_cache_key": "custom-session-42",
+            }
+        )
+        self.assertEqual(t_explicit["prompt_cache_key"], "custom-session-42")

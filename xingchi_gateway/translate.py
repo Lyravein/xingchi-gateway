@@ -6,6 +6,8 @@ Tidak melakukan I/O, tidak membaca env, dan tidak menulis ke soket.
 
 from __future__ import annotations
 
+import hashlib
+
 from .config import DEFAULT_MODEL
 from .stream_translate import (
     ChatStreamState,
@@ -298,6 +300,23 @@ def sanitize_tool_pairs(items: list) -> list:
     return sanitized
 
 
+def derive_prompt_cache_key(
+    model: str, instructions: str, input_items: list
+) -> str:
+    """Buat prompt_cache_key deterministik per sesi agar cache upstream stabil."""
+    first_user = ""
+    if isinstance(input_items, list):
+        for item in input_items:
+            if isinstance(item, dict) and item.get("role") == "user":
+                text = extract_text(item.get("content", "")).strip()
+                if text and not text.startswith("[Earlier conversation history"):
+                    first_user = text[:512]
+                    break
+    seed = f"{model}\n{instructions[:512]}\n{first_user}".encode("utf-8", "replace")
+    digest = hashlib.sha256(seed).hexdigest()[:24]
+    return f"xc_{digest}"
+
+
 def translate_chat_request(body: dict) -> dict:
     messages = body.get("messages")
     if not isinstance(messages, list):
@@ -349,6 +368,16 @@ def translate_chat_request(body: dict) -> dict:
     chat_tools = body.get("tools")
     if isinstance(chat_tools, list):
         responses_body["tools"] = _translate_tools(chat_tools)
+
+    explicit_cache_key = body.get("prompt_cache_key") or body.get("user")
+    if isinstance(explicit_cache_key, str) and explicit_cache_key.strip():
+        responses_body["prompt_cache_key"] = explicit_cache_key.strip()
+    else:
+        responses_body["prompt_cache_key"] = derive_prompt_cache_key(
+            responses_body["model"],
+            responses_body["instructions"],
+            input_items,
+        )
 
     return responses_body
 

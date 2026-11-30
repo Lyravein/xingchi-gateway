@@ -322,3 +322,50 @@ def compact_responses_body(
     updated = dict(body)
     updated["input"] = compacted
     return updated, folded
+
+
+_PRUNED_PREFIX = "[Pruned earlier tool output"
+
+
+def prune_old_tool_outputs(
+    items: list,
+    protect_chars: int = 120000,
+    min_reclaim_chars: int = 40000,
+) -> tuple[list, int, int]:
+    """Mask output tool lama di luar buffer terbaru untuk menjaga ukuran token."""
+    if protect_chars <= 0 or not isinstance(items, list) or not items:
+        return items, 0, 0
+
+    recent_chars = 0
+    candidates: list[tuple[int, str]] = []
+    saved_chars = 0
+
+    for idx in range(len(items) - 1, -1, -1):
+        item = items[idx]
+        if not isinstance(item, dict) or item.get("type") != "function_call_output":
+            continue
+        raw_output = _json_compact(item.get("output", ""))
+        raw_len = len(raw_output)
+        if recent_chars < protect_chars:
+            recent_chars += raw_len
+            continue
+        if raw_len <= 600 or raw_output.startswith(_PRUNED_PREFIX):
+            continue
+        placeholder = (
+            f"{_PRUNED_PREFIX} ({raw_len} chars) to keep session fast; "
+            "re-run tool if needed]"
+        )
+        saved = raw_len - len(placeholder)
+        if saved > 0:
+            candidates.append((idx, placeholder))
+            saved_chars += saved
+
+    if not candidates or (min_reclaim_chars > 0 and saved_chars < min_reclaim_chars):
+        return items, 0, 0
+
+    updated = list(items)
+    for idx, placeholder in candidates:
+        entry = dict(updated[idx])
+        entry["output"] = placeholder
+        updated[idx] = entry
+    return updated, len(candidates), saved_chars

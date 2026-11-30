@@ -59,6 +59,49 @@ class _ResilienceUpstreamHandler(BaseHTTPRequestHandler):
             )
             self.wfile.flush()
             time.sleep(0.45)
+        elif mode == "failed_with_msg":
+            self.wfile.write(
+                b'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_fail","created_at":1,"model":"gpt-6.1-sol"}}\n\n'
+            )
+            self.wfile.write(
+                b'event: response.failed\ndata: {"type":"response.failed","response":{"id":"resp_fail","status":"failed","error":{"code":"server_error","message":"Upstream engine overloaded"}}}\n\n'
+            )
+            self.wfile.flush()
+
+
+class _Flaky502Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    attempts = 0
+
+    def log_message(self, format, *args):
+        return
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length:
+            self.rfile.read(length)
+        type(self).attempts += 1
+        self.close_connection = True
+        if type(self).attempts == 1:
+            body = b'{"error":{"message":"Bad gateway transient","code":"bad_gateway"}}'
+            self.send_response(502)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        body = (
+            b'{"id":"resp_ok_retry","model":"gpt-6.1-sol","status":"completed",'
+            b'"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Pulih"}]}],'
+            b'"usage":{"input_tokens":4,"output_tokens":2,"total_tokens":6}}'
+        )
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
 
 
 class StreamResilienceTests(GatewayTestCase):
@@ -198,3 +241,44 @@ class StreamResilienceTests(GatewayTestCase):
                 self.assertFalse(done)
                 finishes = [c["choices"][0]["finish_reason"] for c in chunks]
                 self.assertNotIn("stop", finishes)
+
+    def test_64_fast_retry_on_instant_502_and_response_failed_error_message(self):
+        status, body = self._run_with_custom_upstream("failed_with_msg")
+        self.assertEqual(status, 200)
+        chunks, done = self.parse_sse(body)
+        self.assertTrue(done)
+        self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "error")
+        self.assertEqual(
+            chunks[-1]["error"],
+            {
+                "message": "Upstream engine overloaded",
+                "type": "upstream_error",
+                "code": "server_error",
+            },
+        )
+
+        _Flaky502Handler.attempts = 0
+        up = ThreadingHTTPServer(("127.0.0.1", 0), _Flaky502Handler)
+        up.daemon_threads = True
+        up_thread = threading.Thread(target=up.serve_forever, daemon=True)
+        up_thread.start()
+        gw, gw_thread = self.start_server(
+            base_url=f"http://127.0.0.1:{up.server_address[1]}"
+        )
+        try:
+            st, resp_body = self.request_port(
+                gw.server_address[1],
+                "POST",
+                "/v1/chat/completions",
+                {"model": "gpt-6.1-sol", "messages": [{"role": "user", "content": "Tes"}]},
+                authorization=GATEWAY_KEY,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(_Flaky502Handler.attempts, 2)
+            payload = self.parse_json(resp_body)
+            self.assertEqual(payload["choices"][0]["message"]["content"], "Pulih")
+        finally:
+            self.stop_admin_server(gw, gw_thread)
+            up.shutdown()
+            up.server_close()
+            up_thread.join(timeout=2)

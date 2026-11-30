@@ -547,3 +547,35 @@ class CompactionTests(GatewayTestCase):
         self.assertIn("TUJUAN_AWAL_PENTING", transcript)
         self.assertIn("ANALISIS_AWAL_UTUH", transcript)
         self.assertIn("omitted earlier output", transcript)
+
+    def test_62_prune_old_tool_outputs_protects_recent_and_respects_reclaim_threshold(self):
+        from xingchi_gateway.compaction import prune_old_tool_outputs
+
+        items = [
+            {"role": "user", "content": [{"type": "input_text", "text": "Mulai"}]},
+            {"type": "function_call", "call_id": "call_old_1", "name": "read", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_old_1", "output": "A" * 3000},
+            {"type": "function_call", "call_id": "call_old_2", "name": "read", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_old_2", "output": "B" * 3000},
+            {"type": "function_call", "call_id": "call_new", "name": "read", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_new", "output": "C" * 1500},
+        ]
+
+        # Reclaim threshold terlalu tinggi -> tidak mengubah apa pun (menjaga prefix cache)
+        unchanged, pruned0, saved0 = prune_old_tool_outputs(
+            items, protect_chars=2000, min_reclaim_chars=10000
+        )
+        self.assertEqual(pruned0, 0)
+        self.assertEqual(saved0, 0)
+        self.assertEqual(unchanged, items)
+
+        # Threshold terpenuhi -> 2 output lama di-mask, output terbaru tetap utuh
+        pruned_items, pruned_count, saved_chars = prune_old_tool_outputs(
+            items, protect_chars=1500, min_reclaim_chars=4000
+        )
+        self.assertEqual(pruned_count, 2)
+        self.assertGreater(saved_chars, 5000)
+        self.assertEqual(pruned_items[2]["call_id"], "call_old_1")
+        self.assertIn("Pruned earlier tool output", pruned_items[2]["output"])
+        self.assertIn("Pruned earlier tool output", pruned_items[4]["output"])
+        self.assertEqual(pruned_items[6]["output"], "C" * 1500)

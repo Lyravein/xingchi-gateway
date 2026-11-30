@@ -21,7 +21,10 @@ DEFAULT_COMPACT_MAX_CHARS = 60000
 DEFAULT_MAX_REQUEST_BODY = 16 * 1024 * 1024
 DEFAULT_KEY_COOLDOWN_SECONDS = 60.0
 DEFAULT_SSE_KEEPALIVE_SECONDS = 15.0
+DEFAULT_PRUNE_PROTECT_CHARS = 120000
+DEFAULT_PRUNE_MIN_RECLAIM_CHARS = 40000
 _TRUE_VALUES = {"1", "true", "yes"}
+_FALSE_VALUES = {"0", "false", "no", "off"}
 
 @dataclass(frozen=True)
 class GatewayConfig:
@@ -45,6 +48,9 @@ class GatewayConfig:
     max_request_body: int = DEFAULT_MAX_REQUEST_BODY
     key_cooldown_seconds: float = DEFAULT_KEY_COOLDOWN_SECONDS
     sse_keepalive_seconds: float = DEFAULT_SSE_KEEPALIVE_SECONDS
+    prune_protect_chars: int = DEFAULT_PRUNE_PROTECT_CHARS
+    prune_min_reclaim_chars: int = DEFAULT_PRUNE_MIN_RECLAIM_CHARS
+    prompt_cache_key_enabled: bool = True
 
 
 def load_dotenv(path: str = ".env") -> None:
@@ -107,6 +113,13 @@ def _env_flag(explicit: bool | None, name: str) -> bool:
     if explicit is not None:
         return bool(explicit)
     return os.environ.get(name, "").strip().lower() in _TRUE_VALUES
+
+
+def _env_flag_default_true(explicit: bool | None, name: str) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    raw = os.environ.get(name, "").strip().lower()
+    return raw not in _FALSE_VALUES if raw else True
 
 def _env_positive_int(explicit, name: str, default: int) -> int:
     raw = explicit if explicit is not None else os.environ.get(name)
@@ -235,6 +248,17 @@ def config_from_env() -> GatewayConfig:
         sse_keepalive_seconds=_env_non_negative_float(
             None, "GATEWAY_SSE_KEEPALIVE_SECONDS", DEFAULT_SSE_KEEPALIVE_SECONDS
         ),
+        prune_protect_chars=_env_non_negative_int(
+            None, "GATEWAY_PRUNE_PROTECT_CHARS", DEFAULT_PRUNE_PROTECT_CHARS
+        ),
+        prune_min_reclaim_chars=_env_non_negative_int(
+            None,
+            "GATEWAY_PRUNE_MIN_RECLAIM_CHARS",
+            DEFAULT_PRUNE_MIN_RECLAIM_CHARS,
+        ),
+        prompt_cache_key_enabled=_env_flag_default_true(
+            None, "GATEWAY_PROMPT_CACHE_KEY"
+        ),
     )
 
 
@@ -287,6 +311,9 @@ def create_config(
     max_request_body: int | None = None,
     key_cooldown_seconds: float | None = None,
     sse_keepalive_seconds: float | None = None,
+    prune_protect_chars: int | None = None,
+    prune_min_reclaim_chars: int | None = None,
+    prompt_cache_key_enabled: bool | None = None,
 ) -> GatewayConfig:
     env_api_key = os.environ.get("XINGCHI_API_KEY", "")
     resolved_api_key = (env_api_key if api_key is None else api_key).strip()
@@ -357,5 +384,18 @@ def create_config(
             sse_keepalive_seconds,
             "GATEWAY_SSE_KEEPALIVE_SECONDS",
             DEFAULT_SSE_KEEPALIVE_SECONDS,
+        ),
+        prune_protect_chars=_env_non_negative_int(
+            prune_protect_chars,
+            "GATEWAY_PRUNE_PROTECT_CHARS",
+            DEFAULT_PRUNE_PROTECT_CHARS,
+        ),
+        prune_min_reclaim_chars=_env_non_negative_int(
+            prune_min_reclaim_chars,
+            "GATEWAY_PRUNE_MIN_RECLAIM_CHARS",
+            DEFAULT_PRUNE_MIN_RECLAIM_CHARS,
+        ),
+        prompt_cache_key_enabled=_env_flag_default_true(
+            prompt_cache_key_enabled, "GATEWAY_PROMPT_CACHE_KEY"
         ),
     )

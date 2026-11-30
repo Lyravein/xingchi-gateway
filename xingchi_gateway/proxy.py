@@ -105,33 +105,53 @@ class ProxyMixin(TraceMixin, StreamMixin):
                     trace.context["key_label"] = label
                 if body is not None:
                     self.dump_upstream(trace, secret, path, body)
-            try:
-                response = request_upstream(
-                    self.config, method, path, body, api_key=secret
-                )
-                status = response.status
-                content_type = response.headers.get(
-                    "Content-Type", "application/json"
-                )
-                if status < 400:
-                    self._mark_key_healthy(candidate)
-                    return response, status, content_type, None
+
+            for attempt in range(2):
+                attempt_started = time.monotonic()
                 try:
-                    error_body = response.read()
+                    response = request_upstream(
+                        self.config, method, path, body, api_key=secret
+                    )
+                    status = response.status
+                    content_type = response.headers.get(
+                        "Content-Type", "application/json"
+                    )
+                    if status < 400:
+                        self._mark_key_healthy(candidate)
+                        return response, status, content_type, None
+                    try:
+                        error_body = response.read()
+                    except _READ_ERRORS:
+                        error_body = b""
+                    response.close()
+                    message, code = parse_error_body(error_body)
+                    failure = UpstreamFailure(status, code, message)
+                except UpstreamFailure as exc:
+                    failure = exc
                 except _READ_ERRORS:
-                    error_body = b""
-                response.close()
-                message, code = parse_error_body(error_body)
-                failure = UpstreamFailure(status, code, message)
-            except UpstreamFailure as exc:
-                failure = exc
-            except _READ_ERRORS:
-                failure = UpstreamFailure(
-                    502,
-                    "upstream_unreachable",
-                    "Upstream unreachable",
-                    error_type="upstream_unreachable",
-                )
+                    failure = UpstreamFailure(
+                        502,
+                        "upstream_unreachable",
+                        "Upstream unreachable",
+                        error_type="upstream_unreachable",
+                    )
+
+                elapsed = time.monotonic() - attempt_started
+                if (
+                    attempt == 0
+                    and elapsed < 5.0
+                    and (
+                        failure.status in (502, 503, 504)
+                        or failure.error_type == "upstream_unreachable"
+                    )
+                ):
+                    route = trace.context["route"] if trace is not None else path
+                    self._log_event(
+                        f"RETRY {route} status={failure.status} elapsed={elapsed:.2f}s"
+                    )
+                    time.sleep(0.5)
+                    continue
+                break
 
             last_failure = failure
             cooldown = self._failover_cooldown(failure.status)
@@ -206,8 +226,31 @@ class ProxyMixin(TraceMixin, StreamMixin):
                 self._log_event(
                     f"COMPACT proactive {trace.context['route']} {before}->{after} folded={folded}"
                 )
+            if (
+                self.config.input_compact_mode != "off"
+                and isinstance(compacted.get("input"), list)
+            ):
+                pruned_items, pruned_count, saved_chars = (
+                    compaction.prune_old_tool_outputs(
+                        compacted["input"],
+                        protect_chars=self.config.prune_protect_chars,
+                        min_reclaim_chars=self.config.prune_min_reclaim_chars,
+                    )
+                )
+                if pruned_count > 0:
+                    compacted = dict(compacted)
+                    compacted["input"] = pruned_items
+                    sanitized_changed = True
+                    self._log_event(
+                        f"PRUNE {trace.context['route']} pruned={pruned_count} saved_chars={saved_chars}"
+                    )
         else:
             compacted, folded = payload_obj, 0
+
+        if not self.config.prompt_cache_key_enabled and "prompt_cache_key" in compacted:
+            compacted = dict(compacted)
+            compacted.pop("prompt_cache_key", None)
+            sanitized_changed = True
 
         if folded > 0 or sanitized_changed or raw_fallback is None:
             upstream_body = json.dumps(

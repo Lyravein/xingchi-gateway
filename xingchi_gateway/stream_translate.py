@@ -144,10 +144,34 @@ class ChatStreamState:
             return "length"
         return "stop"
 
-    def _completed_chunk(self, finish_reason: str) -> dict:
+    def _completed_chunk(self, finish_reason: str, error_info: dict | None = None) -> dict:
         chunk = self.build_chunk({}, finish_reason)
         chunk["usage"] = self.usage
+        if error_info is not None:
+            chunk["error"] = error_info
         return chunk
+
+    @staticmethod
+    def _extract_failed_error(event: dict) -> dict:
+        nested = event.get("response")
+        if not isinstance(nested, dict):
+            nested = event
+        err = nested.get("error") or event.get("error")
+        message = ""
+        code = None
+        if isinstance(err, dict):
+            if isinstance(err.get("message"), str):
+                message = err["message"][:500]
+            if isinstance(err.get("code"), str):
+                code = err["code"]
+        elif isinstance(err, str):
+            message = err[:500]
+        if not message:
+            message = "Upstream response failed"
+        result: dict = {"message": message, "type": "upstream_error"}
+        if code:
+            result["code"] = code
+        return result
 
     def _ensure_started(self) -> list[dict]:
         if not self.first_chunk:
@@ -497,7 +521,7 @@ class ChatStreamState:
             return chunks
         if event_type == "response.failed":
             self.update_metadata(event)
-            return [self._completed_chunk("error")]
+            return [self._completed_chunk("error", self._extract_failed_error(event))]
         return []
 
 

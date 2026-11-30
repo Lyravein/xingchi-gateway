@@ -215,15 +215,21 @@ class StreamMixin:
                             if chunks
                             else "unknown"
                         )
+                        err_msg = (
+                            chunks[-1].get("error", {}).get("message", "")
+                            if chunks and isinstance(chunks[-1].get("error"), dict)
+                            else ""
+                        )
                         if (
                             event_type != "response.completed"
                             or finish_reason in ("length", "error", "content_filter")
                             or not state.has_useful_output()
                         ):
+                            detail_suffix = f" error={err_msg!r}" if err_msg else ""
                             self._log_event(
                                 f"STREAM_FINISH {route} event={event_type} "
                                 f"finish={finish_reason} text_chars={state.text_chars} "
-                                f"tools={state.next_tool_index}"
+                                f"tools={state.next_tool_index}{detail_suffix}"
                             )
                         sent_completed = True
                         if trace is not None and event_type != "response.failed":
