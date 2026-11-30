@@ -1,140 +1,158 @@
 # xingchi-gateway
 
-Gateway lokal Python stdlib (tanpa dependency) yang membungkus upstream
-`api.xingchiapi.com`. Upstream menonaktifkan `/v1/chat/completions` dan menolak
-client non-pemrograman, jadi gateway ini memakai `POST /v1/responses` dengan
-User-Agent client pemrograman, lalu menerjemahkan balik ke format Chat Completions.
+A zero-dependency Python stdlib local gateway for `api.xingchiapi.com`. Because upstream disables `/v1/chat/completions` and rejects non-coding clients, `xingchi-gateway` forwards requests to `POST /v1/responses` with a coding-client `User-Agent` and translates responses (including streaming SSE and tool calls) back to the OpenAI Chat Completions format, alongside `/v1/responses` passthrough.
 
-## Jalan cepat
+## Features
+
+- **Zero dependencies**: Runs on Python 3 standard library only (`python3 gateway.py`).
+- **Chat Completions <-> Responses translation**: Supports streaming SSE, `tools`, `tool_choice` (string or object), `image_url`, `reasoning_effort`, `response_format`, and `usage` mapping.
+- **100-message session limit bypass (Smart Folding)**: Proactively folds older agent history into a structured transcript message (`GATEWAY_MAX_INPUT_ITEMS=90`), caps transcript size (`GATEWAY_COMPACT_MAX_CHARS=60000`), and retries 1x reactively if upstream returns `session_turn_limit_exceeded`.
+- **Tool-calling hardening**: Sanitizes orphan `function_call_output` / dangling `function_call` pairs, recovers streaming tool arguments from `.done` events, and preserves `finish_reason: "tool_calls"` on early stream termination.
+- **Multi-key groups & failover**: Round-robin key pools per route slug (`/slug/v1/...`) with automatic failover and cooldown on `429`/`401` (`403` passed through as-is), managed live via `/admin` without restarting.
+- **Upstream connection pooling**: Thread-safe stdlib HTTP/HTTPS keep-alive pool with automatic stale-socket retry (falls back to `urllib` when an HTTP/HTTPS proxy is configured).
+- **Observability**: Per-request JSONL usage stats (`stats.jsonl` with 5 MB rotation), `/admin` Usage dashboard, stderr diagnostic logs (`COMPACT`, `FAILOVER`, `STREAM_INCOMPLETE`), and opt-in `0600` debug body dumps.
+
+## Quick Start
 
 ```bash
 cp .env.example .env
-# isi XINGCHI_API_KEY sendiri di .env
+# Set XINGCHI_API_KEY in .env (optional if using multi-key mode with GATEWAY_ADMIN_TOKEN or keys.json)
 python3 gateway.py
 ```
 
-Default: `127.0.0.1:8789`, model `gpt-6.1-sol`.
+Verify the server is running (`127.0.0.1:8789`, default model `gpt-6.1-sol`):
 
-## Contoh curl
+```bash
+curl -s http://127.0.0.1:8789/healthz
+```
 
-Non-stream:
+Non-streaming chat request:
 
 ```bash
 curl -s http://127.0.0.1:8789/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"gpt-6.1-sol","messages":[{"role":"user","content":"Halo"}]}'
+  -d '{"model":"gpt-6.1-sol","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-Stream:
+Streaming chat request:
 
 ```bash
 curl -N http://127.0.0.1:8789/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"gpt-6.1-sol","stream":true,"messages":[{"role":"user","content":"Halo"}]}'
+  -d '{"model":"gpt-6.1-sol","stream":true,"messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-Bila `GATEWAY_API_KEY` diisi, tambahkan header `Authorization: Bearer <key>`.
+If `GATEWAY_API_KEY` is configured, pass `Authorization: Bearer <key>` on `/v1/...` and `/<slug>/v1/...` requests.
 
-## Multi-key dan grup
+## Endpoints
 
-Atur file key JSON lewat `GATEWAY_KEYS_FILE` (default `keys.json`) dan kelola
-grup/key tanpa restart melalui GUI admin. Aktifkan GUI dengan
-`GATEWAY_ADMIN_TOKEN=<token-panjang>`, lalu buka `http://127.0.0.1:8789/admin`.
+| Method | Path | Auth | Description |
+| --- | --- | --- | --- |
+| `GET`, `HEAD` | `/`, `/healthz` | None | Healthcheck returning service status and default model |
+| `GET` | `/v1/models` | `GATEWAY_API_KEY` | List upstream models (uses `XINGCHI_API_KEY`) |
+| `POST` | `/v1/chat/completions` | `GATEWAY_API_KEY` | OpenAI Chat Completions translated to `/v1/responses` |
+| `POST` | `/v1/responses` | `GATEWAY_API_KEY` | Responses API passthrough (with `instructions` stripped) |
+| `GET` | `/<slug>/v1/models` | `GATEWAY_API_KEY` | List models using keys from group `<slug>` |
+| `POST` | `/<slug>/v1/chat/completions` | `GATEWAY_API_KEY` | Chat Completions using group `<slug>` key pool + failover |
+| `POST` | `/<slug>/v1/responses` | `GATEWAY_API_KEY` | Responses API using group `<slug>` key pool + failover |
+| `GET` | `/admin` | None (API gated) | Single-page admin UI (`404` if `GATEWAY_ADMIN_TOKEN` is unset) |
+| `GET`, `POST` | `/admin/api/groups` | `GATEWAY_ADMIN_TOKEN` | List or create key groups |
+| `DELETE` | `/admin/api/groups/<slug>` | `GATEWAY_ADMIN_TOKEN` | Delete a key group |
+| `POST` | `/admin/api/groups/<slug>/keys` | `GATEWAY_ADMIN_TOKEN` | Validate and add an upstream key to group `<slug>` |
+| `DELETE` | `/admin/api/groups/<slug>/keys/<id>` | `GATEWAY_ADMIN_TOKEN` | Remove a key from group `<slug>` |
+| `POST` | `/admin/api/groups/<slug>/keys/<id>/reset-cooldown` | `GATEWAY_ADMIN_TOKEN` | Clear cooldown on a key immediately |
+| `GET` | `/admin/api/stats` | `GATEWAY_ADMIN_TOKEN` | Usage summary (today, last 7 days by group/model, recent 20) |
 
-Rute lama `/v1/...` tetap memakai key env `XINGCHI_API_KEY`. Untuk grup bernama
-misalnya `gpt`, gunakan rute:
+## Configuration
 
-- `/gpt/v1/models`
-- `/gpt/v1/chat/completions`
-- `/gpt/v1/responses`
+All settings are read from environment variables (or `.env` in the working directory):
 
-Format file `GATEWAY_KEYS_FILE` berisi grup, slug, protokol, dan daftar key.
-Secret key hanya disimpan dengan permission `0600`; GUI hanya menampilkan 4
-karakter terakhir. Jaga `GATEWAY_ADMIN_TOKEN` dan jangan commit file key JSON.
+| Variable | Default | Description |
+| --- | --- | --- |
+| `XINGCHI_API_KEY` | `""` | Upstream API key for `/v1/...` routes (optional if `GATEWAY_ADMIN_TOKEN` is set or `keys.json` exists) |
+| `XINGCHI_BASE_URL` | `https://api.xingchiapi.com` | Upstream base URL |
+| `XINGCHI_USER_AGENT` | `codex_cli_rs/0.77.0` | User-Agent sent to upstream |
+| `GATEWAY_HOST` | `127.0.0.1` | Bind host |
+| `GATEWAY_PORT` | `8789` | Bind port (`1` to `65535`) |
+| `GATEWAY_UPSTREAM_TIMEOUT` | `300` | Upstream request timeout in seconds |
+| `GATEWAY_API_KEY` | `""` | Optional Bearer token required for inference and `/models` routes |
+| `GATEWAY_KEYS_FILE` | `keys.json` | Path to multi-key JSON store (`0600` permissions) |
+| `GATEWAY_ADMIN_TOKEN` | `""` | Bearer token enabling `/admin` and `/admin/api/*` |
+| `GATEWAY_INPUT_COMPACT_MODE` | `fold` | Compaction strategy: `fold` (Smart Folding), `drop` (sliding window), or `off` |
+| `GATEWAY_MAX_INPUT_ITEMS` | `90` | Proactive item threshold for agent requests (`0` disables proactive compaction) |
+| `GATEWAY_COMPACT_TOOL_MAX_CHARS` | `4000` | Middle-truncation limit per old tool output in folded history (`0` disables) |
+| `GATEWAY_COMPACT_MAX_CHARS` | `60000` | Total character budget for the folded transcript (`0` disables) |
+| `GATEWAY_MAX_REQUEST_BODY` | `16777216` | Maximum inbound request body size in bytes (16 MB; returns `413` if exceeded) |
+| `GATEWAY_KEY_COOLDOWN_SECONDS` | `60` | Base cooldown in seconds when a group key hits `429` (`401` uses at least `300s`) |
+| `GATEWAY_DEBUG_DUMP` | `false` | Set `1`, `true`, or `yes` to write per-request debug JSON dumps |
+| `GATEWAY_DEBUG_DIR` | `<keys_dir>/debug` | Output directory for debug dumps |
+| `GATEWAY_DEBUG_MAX_BODY` | `262144` | Max bytes stored per debug dump body (256 KB) |
+| `GATEWAY_STATS_FILE` | `<keys_dir>/stats.jsonl` | Path for JSONL usage stats (`off` disables recording) |
 
-Jika sebuah grup memiliki beberapa key dan salah satu terkena `429` atau
-`401`, gateway otomatis melakukan failover ke key sehat berikutnya di grup yang
-sama dan menaruh key bermasalah dalam masa cooldown
-(`GATEWAY_KEY_COOLDOWN_SECONDS`, default `60` detik untuk `429`). Error `403`
-diteruskan ke client apa adanya tanpa memicu failover atau cooldown.
+## Multi-Key Groups & Failover
 
-## Menembus batas 100 pesan (Smart Folding)
+Enable the admin UI with `GATEWAY_ADMIN_TOKEN=<long-secret-token>` and visit `http://127.0.0.1:8789/admin`. Keys are stored atomically with `0600` permissions and hot-reloaded on change; the UI and API only expose the last 4 characters.
 
-Upstream menolak request dengan `400` (`session_turn_limit_exceeded`) ketika
-sesi melewati batas giliran/pesan (umumnya 100 item, terutama pada sesi agent
-dengan banyak tool call). Gateway menanganinya di `/v1/chat/completions`,
-`/v1/responses`, serta seluruh rute grup:
+When a group has multiple keys:
+- Requests rotate across healthy keys via round-robin.
+- If a key returns `429` or `401`, it is placed in cooldown and the gateway retries the next healthy key in the same group before responding to the client.
+- `403` responses are forwarded directly to the client without marking keys unhealthy or triggering failover.
+- Cooldowns can be cleared immediately via **Reset** in `/admin`.
 
-- `GATEWAY_INPUT_COMPACT_MODE=fold` (default): untuk request agent (yang
-  membawa `tools` atau item `function_call`), item lama di atas ambang
-  `GATEWAY_MAX_INPUT_ITEMS` dilipat secara proaktif menjadi 1 pesan transcript
-  terstruktur, sedangkan item terbaru (termasuk pasangan `function_call` dan
-  `function_call_output`) dipertahankan utuh. Request chat biasa tanpa tools
-  tidak dilipat proaktif dan hanya dilindungi retry reaktif 1x bila upstream
-  membalas `session_turn_limit_exceeded`. Mode lain: `drop` atau `off`.
-- `GATEWAY_MAX_INPUT_ITEMS=90` (default): batas aman proaktif di bawah 100
-  untuk jalur agent (serta batas lipatan saat retry reaktif).
-- `GATEWAY_COMPACT_TOOL_MAX_CHARS=4000` (default): memotong bagian tengah
-  output tool yang sangat besar di history lama (`0` untuk menonaktifkan).
-- `GATEWAY_COMPACT_MAX_CHARS=60000` (default): batas total karakter transcript
-  hasil lipatan agar token dan latency tetap terkendali pada sesi 200-400+
-  pesan; output tool lama diringkas terlebih dahulu sebelum pesan user/assistant.
+## Long Sessions & Tool Calling Reliability
 
-Gateway juga menormalkan pasangan `function_call`/`function_call_output`
-(mencegah error orphan `call_id`), memulihkan argumen tool dari event `.done`
-saat streaming, dan memakai connection pooling HTTP/HTTPS stdlib ke upstream.
-Key yang sedang cooldown dapat di-reset langsung dari `/admin`.
+Upstream rejects sessions with `400` (`session_turn_limit_exceeded`) once they exceed its turn/message cap (typically 100 items):
 
-## Pasang di 9Router
+- **Agent-only proactive compaction**: When a request includes `tools` or `function_call` items and exceeds `GATEWAY_MAX_INPUT_ITEMS` (`90`), older items are folded per bucket (~30 items per step for prompt-cache stability) into a single structured transcript message while keeping recent turns and `function_call`/`function_call_output` pairs intact.
+- **Plain chat preservation**: Conversations without tools are sent unmodified and only trigger a 1x reactive retry if upstream returns `session_turn_limit_exceeded`.
+- **Character budget (`GATEWAY_COMPACT_MAX_CHARS`)**: If a folded transcript grows past 60k characters in 200-400+ message sessions, oldest tool outputs are summarized to 1-line placeholders first so early user and assistant messages stay intact.
+- **Tool-call integrity**: Orphan `function_call_output` items are converted to safe `user` notes, dangling `function_call` items receive a synthetic output, streaming tool arguments are recovered from `.done` / `output_item.done` / `response.completed` events without duplication, and `finish_reason: "tool_calls"` is preserved on early stream termination.
 
-- Base URL: `http://127.0.0.1:8789/v1`
-- Model: `gpt-6.1-sol`
-- API key: kosongkan, atau isi sama dengan `GATEWAY_API_KEY` bila dipakai.
+## Using with 9Router / OmniRoute
 
-## Deploy sebagai service
+- **Base URL**: `http://127.0.0.1:8789/v1` (or `http://127.0.0.1:8789/<slug>/v1` for a key group)
+- **Model**: `gpt-6.1-sol`
+- **API key**: leave blank, or set to match `GATEWAY_API_KEY` if enabled.
 
-Salin **folder project** (bukan hanya satu file) ke server, lalu isi `.env`.
-Contoh unit systemd ada di `xingchi-gateway.service.example`. Perintah jalan tetap
-`python3 gateway.py`.
+## Deploying with systemd
 
-## Debug dump
-
-Untuk investigasi isi request/response:
+Clone the repository onto your server, create `.env`, and configure `xingchi-gateway.service.example`:
 
 ```bash
-GATEWAY_DEBUG_DUMP=1 python3 gateway.py
+git clone https://github.com/Lyravein/xingchi-gateway.git /opt/xingchi-gateway
+cd /opt/xingchi-gateway
+cp .env.example .env
+# Edit .env, then install and start the systemd unit
 ```
 
-- `GATEWAY_DEBUG_DUMP=1` (juga `true`/`yes`) menyalakan dump; default mati.
-- `GATEWAY_DEBUG_DIR` menentukan folder tujuan; default `debug/` di direktori
-  yang sama dengan file key.
-- `GATEWAY_DEBUG_MAX_BODY` membatasi ukuran body per file (default 262144 byte);
-  body yang lebih besar dipotong dan ditandai `truncated`.
+Updating an existing git-cloned deployment:
 
-Setiap request chat/responses menghasilkan hingga tiga file: `<id>-inbound.json`
-(body client), `<id>-upstream.json` (body yang dikirim ke upstream), dan
-`<id>-response.json` (body/SSE respons). Isinya adalah prompt dan respons asli:
-simpan lokal, jangan dibagikan, dan matikan lagi setelah investigasi selesai.
-Secret key tidak pernah ikut; hanya label dan 4 digit terakhir.
+```bash
+git -C /opt/xingchi-gateway pull --ff-only && systemctl --user restart xingchi-gateway.service
+```
 
-## Statistik usage
+Key runtime events are logged to `stderr` (`journalctl`): `COMPACT proactive|reactive ...`, `FAILOVER ...`, and `STREAM_INCOMPLETE ... reason=...`.
 
-Satu baris JSONL per request chat/responses dicatat ke `stats.jsonl` (default di
-direktori yang sama dengan file key). Ubah lokasinya dengan `GATEWAY_STATS_FILE`,
-atau matikan dengan `GATEWAY_STATS_FILE=off`. File dirotasi ke `stats.jsonl.1`
-saat melewati 5 MB.
+## Debug Dump & Usage Statistics
 
-Ringkasan tersedia di `GET /admin/api/stats` (Bearer admin token) dan pada bagian
-Usage di halaman admin: per grup hari ini, 7 hari terakhir, serta 10 request
-terakhir.
+- **Debug dumps** (`GATEWAY_DEBUG_DUMP=1`): Writes `<id>-inbound.json`, `<id>-upstream.json`, and `<id>-response.json` (`0600`) for each request, even when upstream returns `4xx`/`5xx`. Secrets are never written. Disable after debugging.
+- **Usage stats** (`stats.jsonl`): Appends one JSONL record per completed request (including `compacted` item count), rotates to `stats.jsonl.1` at 5 MB, and aggregates both files for `GET /admin/api/stats` and the `/admin` Usage tables.
 
-## Catatan penting
+## Development & Testing
 
-- Upstream menyuntikkan prompt Codex berukuran sekitar 18k token per sesi sebagai
-  `instructions`. Itu tidak bisa dihilangkan dari sisi akun, tetapi gateway selalu
-  membuang `instructions` sebelum mengirim respons ke client.
-- Jangan commit `.env`; file itu sudah dikecualikan lewat `.gitignore`.
+Architecture overview and module boundaries are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-## Lisensi
+Run the full stdlib test suite (58 tests):
 
-MIT, lihat berkas [LICENSE](LICENSE).
+```bash
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost python3 -m unittest discover -s tests -t . -v
+```
+
+## Security Notes
+
+- Upstream injects a ~18k-token Codex `instructions` prompt per session; the gateway always strips `instructions` before returning responses to clients.
+- `.env`, `keys.json`, `stats.jsonl*`, and `debug/` are excluded in `.gitignore` and must never be committed.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
