@@ -9,7 +9,11 @@ from __future__ import annotations
 import http.client
 import json
 import socket
+import ssl
+import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 
@@ -23,6 +27,15 @@ _NETWORK_ERRORS = (
     http.client.HTTPException,
     OSError,
 )
+
+_REUSE_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    BrokenPipeError,
+    ConnectionResetError,
+)
+
+_SSL_CONTEXT = ssl.create_default_context()
 
 
 @dataclass
@@ -46,6 +59,114 @@ def upstream_url(config: GatewayConfig, path: str) -> str:
     return f"{config.base_url}{path}"
 
 
+class _PooledResponse:
+    """Wrapper respons http.client agar close() mengembalikan koneksi ke pool."""
+
+    def __init__(self, conn, resp, pool: "_UpstreamPool", key: tuple):
+        self._conn = conn
+        self._resp = resp
+        self._pool = pool
+        self._key = key
+        self._closed = False
+        self.status = resp.status
+        self.headers = resp.headers
+
+    def read(self, amt=None) -> bytes:
+        return self._resp.read() if amt is None else self._resp.read(amt)
+
+    def readline(self, limit: int = -1) -> bytes:
+        return self._resp.readline() if limit < 0 else self._resp.readline(limit)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._resp.close()
+        except Exception:
+            pass
+        try:
+            if self._resp.isclosed() and not getattr(self._resp, "will_close", True):
+                self._pool.release(self._key, self._conn)
+                return
+        except Exception:
+            pass
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+
+
+class _UpstreamPool:
+    """Pool koneksi HTTP/HTTPS thread-safe berbasis Python stdlib."""
+
+    def __init__(self, max_idle: int = 4, idle_ttl: float = 30.0):
+        self.max_idle = max_idle
+        self.idle_ttl = idle_ttl
+        self._lock = threading.Lock()
+        self._idle: dict[tuple[str, str, int], list[tuple[object, float]]] = {}
+
+    def _new_conn(self, scheme: str, host: str, port: int, timeout: float):
+        if scheme == "https":
+            return http.client.HTTPSConnection(
+                host, port=port, timeout=timeout, context=_SSL_CONTEXT
+            )
+        return http.client.HTTPConnection(host, port=port, timeout=timeout)
+
+    def acquire(
+        self, scheme: str, host: str, port: int, timeout: float
+    ) -> tuple[object, bool]:
+        key = (scheme, host, port)
+        now = time.monotonic()
+        stale = []
+        chosen = None
+        with self._lock:
+            bucket = self._idle.get(key)
+            while bucket:
+                conn, last_used = bucket.pop()
+                if now - last_used <= self.idle_ttl and getattr(conn, "sock", None) is not None:
+                    chosen = conn
+                    break
+                stale.append(conn)
+        for conn in stale:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if chosen is not None:
+            chosen.timeout = timeout
+            if chosen.sock is not None:
+                chosen.sock.settimeout(timeout)
+            return chosen, True
+        return self._new_conn(scheme, host, port, timeout), False
+
+    def release(self, key: tuple[str, str, int], conn) -> None:
+        now = time.monotonic()
+        evicted = None
+        with self._lock:
+            bucket = self._idle.setdefault(key, [])
+            if len(bucket) >= self.max_idle:
+                evicted, _ = bucket.pop(0)
+            bucket.append((conn, now))
+        if evicted is not None:
+            try:
+                evicted.close()
+            except Exception:
+                pass
+
+
+_POOL = _UpstreamPool()
+
+
+def _uses_proxy(scheme: str, host: str) -> bool:
+    if host.lower() in ("127.0.0.1", "localhost", "::1"):
+        return False
+    proxies = urllib.request.getproxies()
+    if scheme not in proxies:
+        return False
+    return not urllib.request.proxy_bypass(host)
+
+
 def open_upstream(
     config: GatewayConfig,
     method: str,
@@ -53,13 +174,46 @@ def open_upstream(
     body: bytes | None = None,
     api_key: str | None = None,
 ):
-    request = urllib.request.Request(
-        upstream_url(config, path),
-        data=body,
-        headers=upstream_headers(config, api_key),
-        method=method,
-    )
-    return urllib.request.urlopen(request, timeout=config.upstream_timeout)
+    url = upstream_url(config, path)
+    parts = urllib.parse.urlsplit(url)
+    scheme = (parts.scheme or "https").lower()
+    host = parts.hostname or ""
+    port = parts.port or (443 if scheme == "https" else 80)
+    headers = upstream_headers(config, api_key)
+
+    if _uses_proxy(scheme, host) or scheme not in ("http", "https"):
+        request = urllib.request.Request(
+            url, data=body, headers=headers, method=method
+        )
+        return urllib.request.urlopen(request, timeout=config.upstream_timeout)
+
+    target = parts.path or "/"
+    if parts.query:
+        target = f"{target}?{parts.query}"
+    req_headers = dict(headers)
+    req_headers["Connection"] = "keep-alive"
+    key = (scheme, host, port)
+
+    for attempt in range(2):
+        conn, reused = _POOL.acquire(scheme, host, port, config.upstream_timeout)
+        try:
+            conn.request(method, target, body=body, headers=req_headers)
+            resp = conn.getresponse()
+            return _PooledResponse(conn, resp, _POOL, key)
+        except _REUSE_ERRORS:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if reused and attempt == 0:
+                continue
+            raise
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
 
 
 def _read_http_error(exc: urllib.error.HTTPError) -> bytes:
@@ -124,7 +278,7 @@ def request_upstream(
 ):
     """Buka respons upstream; HTTPError/putus jaringan jadi UpstreamFailure."""
     try:
-        return open_upstream(config, method, path, body, api_key)
+        response = open_upstream(config, method, path, body, api_key)
     except urllib.error.HTTPError as exc:
         message, code = parse_error_body(_read_http_error(exc))
         raise UpstreamFailure(exc.code, code, message) from None
@@ -135,6 +289,17 @@ def request_upstream(
             "Upstream unreachable",
             error_type="upstream_unreachable",
         ) from exc
+
+    if response.status >= 400:
+        try:
+            error_body = response.read(2_000_000)
+        except (OSError, http.client.IncompleteRead):
+            error_body = b""
+        finally:
+            response.close()
+        message, code = parse_error_body(error_body)
+        raise UpstreamFailure(response.status, code, message)
+    return response
 
 
 def read_stream_response(response):

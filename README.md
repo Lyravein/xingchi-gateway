@@ -76,6 +76,14 @@ dengan banyak tool call). Gateway menanganinya di `/v1/chat/completions`,
   untuk jalur agent (serta batas lipatan saat retry reaktif).
 - `GATEWAY_COMPACT_TOOL_MAX_CHARS=4000` (default): memotong bagian tengah
   output tool yang sangat besar di history lama (`0` untuk menonaktifkan).
+- `GATEWAY_COMPACT_MAX_CHARS=60000` (default): batas total karakter transcript
+  hasil lipatan agar token dan latency tetap terkendali pada sesi 200-400+
+  pesan; output tool lama diringkas terlebih dahulu sebelum pesan user/assistant.
+
+Gateway juga menormalkan pasangan `function_call`/`function_call_output`
+(mencegah error orphan `call_id`), memulihkan argumen tool dari event `.done`
+saat streaming, dan memakai connection pooling HTTP/HTTPS stdlib ke upstream.
+Key yang sedang cooldown dapat di-reset langsung dari `/admin`.
 
 ## Pasang di 9Router
 

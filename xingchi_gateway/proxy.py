@@ -12,21 +12,20 @@ import json
 import sys
 import time
 
-from . import compaction, debugdump, stats
+from . import compaction
 from .config import DEFAULT_MODEL
 from .handler_io import RequestBodyTooLarge, close_quietly, sanitize_json_body
+from .stream_proxy import StreamMixin
+from .trace import RequestTrace, TraceMixin, _tokens
 from .translate import (
-    ChatStreamState,
+    sanitize_tool_pairs,
     strip_instructions,
-    stream_closed_chunk,
-    stream_done_chunk,
     translate_chat_request,
     translate_responses_to_chat,
 )
 from .upstream import (
     UpstreamFailure,
     parse_error_body,
-    read_stream_response,
     request_upstream,
 )
 
@@ -43,36 +42,8 @@ MODELS_FALLBACK = {
 
 _READ_ERRORS = (http.client.HTTPException, http.client.IncompleteRead, OSError)
 
-def _tokens(usage, prompt_key: str, completion_key: str):
-    if not isinstance(usage, dict):
-        return None, None
-    prompt = usage.get(prompt_key)
-    completion = usage.get(completion_key)
-    return (
-        prompt if isinstance(prompt, int) else None,
-        completion if isinstance(completion, int) else None,
-    )
 
-class RequestTrace:
-    """State observasi satu request model: konteks rute, id dump, waktu, token."""
-
-    def __init__(self, config, context: dict):
-        self.config = config
-        self.context = context
-        self.dump_id = (
-            debugdump.new_dump_id() if debugdump.dump_enabled(config) else ""
-        )
-        self.max_body = debugdump.max_body(config)
-        self.sse = (
-            debugdump.StreamAccumulator(self.max_body) if self.dump_id else None
-        )
-        self.started = time.monotonic()
-        self.model = ""
-        self.stream = False
-        self.prompt_tokens = None
-        self.completion_tokens = None
-
-class ProxyMixin:
+class ProxyMixin(TraceMixin, StreamMixin):
     """Potongan handler yang berbicara ke upstream."""
 
     def _log_event(self, message: str) -> None:
@@ -204,117 +175,6 @@ class ProxyMixin:
 
         self.send_raw(status, content_type, body)
 
-    def request_context(self, endpoint: str) -> dict:
-        context = getattr(self, "_proxy_context", None)
-        if not isinstance(context, dict):
-            context = {}
-        label = context.get("key_label")
-        return {
-            "group": context.get("group") or "default",
-            "key_label": label if isinstance(label, str) else "env",
-            "endpoint": context.get("endpoint") or endpoint,
-            "route": self.request_path(),
-        }
-
-    def start_trace(self, endpoint: str) -> RequestTrace:
-        return RequestTrace(self.config, self.request_context(endpoint))
-
-    def finish_trace(self, trace: RequestTrace) -> None:
-        duration = time.monotonic() - trace.started
-        stats.record(trace.config, {
-            "ts": debugdump.utc_now(),
-            "route": trace.context["route"],
-            "group": trace.context["group"],
-            "endpoint": trace.context["endpoint"],
-            "model": trace.model,
-            "status": getattr(self, "_response_status", None),
-            "stream": trace.stream,
-            "duration_ms": int(duration * 1000),
-            "prompt_tokens": trace.prompt_tokens,
-            "completion_tokens": trace.completion_tokens,
-            "key_label": trace.context["key_label"],
-        })
-
-    def dump_inbound(self, trace: RequestTrace, raw_body: bytes) -> None:
-        if not trace.dump_id:
-            return
-        body, truncated = debugdump.body_field(raw_body, trace.max_body)
-        payload = {
-            "ts": debugdump.utc_now(),
-            "route": trace.context["route"],
-            "endpoint": trace.context["endpoint"],
-            "model": trace.model,
-            "body": body,
-        }
-        if truncated:
-            payload["truncated"] = True
-        debugdump.write_dump(trace.config, trace.dump_id, "inbound", payload)
-
-    def dump_upstream(
-        self, trace: RequestTrace, api_key: str | None, path: str, raw: bytes
-    ) -> None:
-        if not trace.dump_id:
-            return
-        secret = trace.config.api_key if api_key is None else api_key
-        body, truncated = debugdump.body_field(raw, trace.max_body)
-        payload = {
-            "ts": debugdump.utc_now(),
-            "route": trace.context["route"],
-            "endpoint": trace.context["endpoint"],
-            "model": trace.model,
-            "key_label": trace.context["key_label"],
-            "key_last4": secret[-4:] if isinstance(secret, str) else "",
-            "path": path,
-            "body": body,
-        }
-        if truncated:
-            payload["truncated"] = True
-        debugdump.write_dump(trace.config, trace.dump_id, "upstream", payload)
-
-    def dump_response(
-        self, trace: RequestTrace, body=None, stream: bool = False,
-        truncated: bool = False, status: int | None = None,
-    ) -> None:
-        if not trace.dump_id:
-            return
-        if stream and trace.sse is not None:
-            body = trace.sse.text()
-            truncated = trace.sse.truncated
-        payload = {
-            "ts": debugdump.utc_now(),
-            "route": trace.context["route"],
-            "endpoint": trace.context["endpoint"],
-            "status": (
-                status
-                if status is not None
-                else getattr(self, "_response_status", None)
-            ),
-            "stream": stream,
-            "body": body,
-        }
-        if truncated:
-            payload["truncated"] = True
-        debugdump.write_dump(trace.config, trace.dump_id, "response", payload)
-
-    def dump_body(self, trace: RequestTrace, raw: bytes):
-        if not trace.dump_id:
-            return None, False
-        return debugdump.body_field(raw, trace.max_body)
-
-    def accumulate_sse(self, trace: RequestTrace, data: str) -> None:
-        if trace.sse is not None:
-            trace.sse.add(data)
-
-    def capture_stream_usage(self, trace: RequestTrace, event: dict) -> None:
-        nested = event.get("response")
-        if not isinstance(nested, dict):
-            nested = event
-        usage = nested.get("usage")
-        if isinstance(usage, dict):
-            trace.prompt_tokens, trace.completion_tokens = _tokens(
-                usage, "input_tokens", "output_tokens"
-            )
-
     def _open_compacted(
         self,
         payload_obj: dict,
@@ -322,15 +182,25 @@ class ProxyMixin:
         candidates: list[dict],
         trace: RequestTrace,
     ):
-        """Kompakasi proaktif untuk payload agent, plus 1x retry saat 400 batas sesi."""
+        """Sanitasi tool pair, kompakasi proaktif agent, plus 1x retry 400 batas sesi."""
+        sanitized_changed = False
+        if isinstance(payload_obj.get("input"), list):
+            cleaned_input = sanitize_tool_pairs(payload_obj["input"])
+            if cleaned_input != payload_obj["input"]:
+                payload_obj = dict(payload_obj)
+                payload_obj["input"] = cleaned_input
+                sanitized_changed = True
+
         if compaction.is_agent_payload(payload_obj):
             compacted, folded = compaction.compact_responses_body(
                 payload_obj,
                 max_items=self.config.max_input_items,
                 mode=self.config.input_compact_mode,
                 tool_max_chars=self.config.compact_tool_max_chars,
+                compact_max_chars=self.config.compact_max_chars,
             )
             if folded > 0:
+                trace.compacted += folded
                 before = len(payload_obj.get("input", []))
                 after = len(compacted.get("input", []))
                 self._log_event(
@@ -339,7 +209,7 @@ class ProxyMixin:
         else:
             compacted, folded = payload_obj, 0
 
-        if folded > 0 or raw_fallback is None:
+        if folded > 0 or sanitized_changed or raw_fallback is None:
             upstream_body = json.dumps(
                 compacted, ensure_ascii=False, separators=(",", ":")
             ).encode("utf-8")
@@ -371,8 +241,10 @@ class ProxyMixin:
                 max_items=tighter_limit,
                 mode=self.config.input_compact_mode,
                 tool_max_chars=self.config.compact_tool_max_chars,
+                compact_max_chars=self.config.compact_max_chars,
             )
             if folded2 > 0:
+                trace.compacted += folded2
                 before = len(compacted.get("input", []))
                 after = len(retried.get("input", []))
                 self._log_event(
@@ -468,46 +340,6 @@ class ProxyMixin:
         self.dump_response(trace, body=value, truncated=truncated)
         self.send_raw(status, content_type, sanitize_json_body(body, content_type))
 
-    def stream_passthrough_responses(
-        self, response, trace: RequestTrace | None = None
-    ) -> None:
-        content_type = response.headers.get("Content-Type", "text/event-stream")
-        self.start_sse(response.status, content_type)
-
-        try:
-            for _, data in read_stream_response(response):
-                if not data:
-                    continue
-                if trace is not None:
-                    self.accumulate_sse(trace, data)
-                if data != "[DONE]":
-                    try:
-                        parsed = json.loads(data)
-                    except json.JSONDecodeError:
-                        parsed = None
-                    if parsed is not None:
-                        if trace is not None:
-                            self.capture_stream_usage(trace, parsed)
-                        data = json.dumps(
-                            strip_instructions(parsed), ensure_ascii=False,
-                            separators=(",", ":"),
-                        )
-                if not self.write_bytes(f"data: {data}\n\n".encode("utf-8")):
-                    route = (
-                        trace.context["route"]
-                        if trace is not None
-                        else self.request_path()
-                    )
-                    self._log_event(
-                        f"STREAM_INCOMPLETE {route} reason=client_disconnected"
-                    )
-                    break
-                self.flush_client()
-        finally:
-            close_quietly(response)
-            if trace is not None:
-                self.dump_response(trace, stream=True)
-
     def proxy_chat_completions(
         self, api_key: str | None = None, candidates: list[dict] | None = None
     ) -> None:
@@ -589,72 +421,3 @@ class ProxyMixin:
         value, truncated = self.dump_body(trace, upstream_json_bytes)
         self.dump_response(trace, body=value, truncated=truncated)
         self.send_json(200, strip_instructions(chat_payload))
-
-    def stream_chat_response(
-        self, response, chat_request: dict, trace: RequestTrace | None = None
-    ) -> None:
-        state = ChatStreamState(chat_request.get("model") or DEFAULT_MODEL)
-        self.start_sse()
-        sent_completed = False
-        disconnected = False
-
-        route = trace.context["route"] if trace is not None else self.request_path()
-        try:
-            for event_name, data in read_stream_response(response):
-                if not data:
-                    continue
-                if trace is not None:
-                    self.accumulate_sse(trace, data)
-                if data == "[DONE]":
-                    if not sent_completed:
-                        self._log_event(
-                            f"STREAM_INCOMPLETE {route} reason=done_without_completed"
-                        )
-                        if not self.write_sse_json(stream_done_chunk(state)):
-                            disconnected = True
-                            break
-                        sent_completed = True
-                    if not self.write_done():
-                        disconnected = True
-                    break
-
-                try:
-                    event = json.loads(data)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(event, dict):
-                    continue
-
-                chunks = state.translate_event(event_name, event)
-                for chunk in chunks:
-                    if not self.write_sse_json(chunk):
-                        disconnected = True
-                        break
-                if disconnected:
-                    break
-                event_type = event_name or event.get("type")
-                if event_type in (
-                    "response.completed",
-                    "response.incomplete",
-                    "response.failed",
-                ):
-                    sent_completed = True
-                    if trace is not None and event_type != "response.failed":
-                        self.capture_stream_usage(trace, event)
-                    if not self.write_done():
-                        disconnected = True
-                    break
-        finally:
-            close_quietly(response)
-            if trace is not None:
-                self.dump_response(trace, stream=True)
-
-        if disconnected and not sent_completed:
-            self._log_event(f"STREAM_INCOMPLETE {route} reason=client_disconnected")
-            return
-        if disconnected or sent_completed:
-            return
-        self._log_event(f"STREAM_INCOMPLETE {route} reason=upstream_eof")
-        if not self.write_sse_json(stream_closed_chunk(state)):
-            return
-        self.write_done()

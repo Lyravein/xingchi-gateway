@@ -1,0 +1,366 @@
+"""State dan helper murni pemetaan event SSE Responses -> chunk Chat.
+
+Dipisahkan dari translate.py agar ukuran modul tetap ramping dan tidak ada
+circular import. Tidak melakukan I/O, tidak membaca env, tanpa soket.
+"""
+
+from __future__ import annotations
+
+import json
+
+
+def json_string(value) -> str:
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return ""
+    try:
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def chat_usage_from_responses(usage) -> dict:
+    if not isinstance(usage, dict):
+        usage = {}
+    prompt_tokens = usage.get("input_tokens", 0)
+    completion_tokens = usage.get("output_tokens", 0)
+    total_tokens = usage.get("total_tokens", prompt_tokens + completion_tokens)
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+    }
+
+
+def response_created_value(value) -> int:
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            return 0
+    return 0
+
+
+class ChatStreamState:
+    """State murni untuk memetakan event SSE Responses menjadi chunk Chat."""
+
+    def __init__(self, fallback_model: str):
+        self.upstream_id = ""
+        self.created = 0
+        self.model = fallback_model
+        self.usage = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        }
+        self.first_chunk = True
+        self.function_called = False
+        self.tool_index_by_item: dict[str, int] = {}
+        self.tool_index_by_output: dict[int, int] = {}
+        self._tool_args_emitted: dict[int, str] = {}
+        self.next_tool_index = 0
+
+    def update_metadata(self, data: dict) -> None:
+        nested = data.get("response")
+        if not isinstance(nested, dict):
+            nested = data
+        upstream_id = nested.get("id")
+        if isinstance(upstream_id, str) and upstream_id:
+            self.upstream_id = upstream_id
+        created = nested.get("created_at", nested.get("created", self.created))
+        self.created = response_created_value(created)
+        model = nested.get("model")
+        if isinstance(model, str) and model:
+            self.model = model
+        usage = nested.get("usage")
+        if isinstance(usage, dict):
+            self.usage = chat_usage_from_responses(usage)
+
+    def build_chunk(self, delta: dict, finish_reason=None) -> dict:
+        return {
+            "id": self.upstream_id,
+            "object": "chat.completion.chunk",
+            "created": self.created,
+            "model": self.model,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": delta,
+                    "finish_reason": finish_reason,
+                }
+            ],
+        }
+
+    def _delta(self) -> dict:
+        delta: dict = {}
+        if self.first_chunk:
+            delta["role"] = "assistant"
+            self.first_chunk = False
+        return delta
+
+    def _finish_reason(self, data: dict) -> str:
+        nested = data.get("response")
+        if not isinstance(nested, dict):
+            nested = data
+        if self.function_called:
+            return "tool_calls"
+        status = nested.get("status")
+        if status == "failed":
+            return "error"
+        incomplete = nested.get("incomplete_details")
+        if isinstance(incomplete, dict):
+            reason = incomplete.get("reason")
+            if reason == "content_filter":
+                return "content_filter"
+            if reason == "max_output_tokens":
+                return "length"
+        if status == "incomplete":
+            return "length"
+        return "stop"
+
+    def _completed_chunk(self, finish_reason: str) -> dict:
+        chunk = self.build_chunk({}, finish_reason)
+        chunk["usage"] = self.usage
+        return chunk
+
+    def _output_text_chunk(self, event: dict) -> list[dict]:
+        text = event.get("delta")
+        if not isinstance(text, str):
+            return []
+        delta = self._delta()
+        delta["content"] = text
+        return [self.build_chunk(delta)]
+
+    def _refusal_chunk(self, event: dict) -> list[dict]:
+        text = event.get("delta")
+        if not isinstance(text, str):
+            return []
+        delta = self._delta()
+        delta["refusal"] = text
+        return [self.build_chunk(delta)]
+
+    def _find_registered_tool(self, item: dict, output_index) -> int | None:
+        item_id = item.get("id")
+        if isinstance(item_id, str) and item_id in self.tool_index_by_item:
+            return self.tool_index_by_item[item_id]
+        call_id = item.get("call_id")
+        if isinstance(call_id, str) and call_id in self.tool_index_by_item:
+            return self.tool_index_by_item[call_id]
+        if (
+            isinstance(output_index, int)
+            and not isinstance(output_index, bool)
+            and output_index in self.tool_index_by_output
+        ):
+            return self.tool_index_by_output[output_index]
+        return None
+
+    def _announce_tool(self, item: dict, output_index=None) -> tuple[int, list[dict]]:
+        existing = self._find_registered_tool(item, output_index)
+        if existing is not None:
+            return existing, []
+
+        self.function_called = True
+        tool_index = self.next_tool_index
+        self.next_tool_index += 1
+
+        raw_call_id = item.get("call_id") or item.get("id")
+        call_id = (
+            raw_call_id
+            if isinstance(raw_call_id, str) and raw_call_id
+            else f"call_{tool_index}"
+        )
+        item_id = item.get("id")
+        if isinstance(item_id, str) and item_id:
+            self.tool_index_by_item[item_id] = tool_index
+        self.tool_index_by_item[call_id] = tool_index
+        if isinstance(output_index, int) and not isinstance(output_index, bool):
+            self.tool_index_by_output[output_index] = tool_index
+
+        raw_args = item.get("arguments")
+        if isinstance(raw_args, str):
+            initial_args = raw_args
+        elif raw_args is not None:
+            initial_args = json_string(raw_args)
+        else:
+            initial_args = ""
+        self._tool_args_emitted[tool_index] = initial_args
+
+        name = item.get("name")
+        delta = self._delta()
+        delta["tool_calls"] = [
+            {
+                "index": tool_index,
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": name if isinstance(name, str) else "",
+                    "arguments": initial_args,
+                },
+            }
+        ]
+        return tool_index, [self.build_chunk(delta)]
+
+    def _resolve_tool_index(self, event: dict) -> int | None:
+        item_id = event.get("item_id")
+        if isinstance(item_id, str) and item_id in self.tool_index_by_item:
+            return self.tool_index_by_item[item_id]
+        call_id = event.get("call_id")
+        if isinstance(call_id, str) and call_id in self.tool_index_by_item:
+            return self.tool_index_by_item[call_id]
+        output_index = event.get("output_index")
+        if (
+            isinstance(output_index, int)
+            and not isinstance(output_index, bool)
+            and output_index in self.tool_index_by_output
+        ):
+            return self.tool_index_by_output[output_index]
+        if self.next_tool_index > 0:
+            return self.next_tool_index - 1
+        return None
+
+    def _emit_args_delta(self, tool_index: int, text: str) -> list[dict]:
+        if not text:
+            return []
+        self._tool_args_emitted[tool_index] = (
+            self._tool_args_emitted.get(tool_index, "") + text
+        )
+        delta = self._delta()
+        delta["tool_calls"] = [
+            {
+                "index": tool_index,
+                "function": {"arguments": text},
+            }
+        ]
+        return [self.build_chunk(delta)]
+
+    def _reconcile_done_args(
+        self, tool_index: int, raw_args: object, ensure_non_empty: bool = False
+    ) -> list[dict]:
+        if isinstance(raw_args, str):
+            done_str = raw_args
+        elif raw_args is not None:
+            done_str = json_string(raw_args)
+        else:
+            done_str = ""
+
+        emitted = self._tool_args_emitted.get(tool_index, "")
+        if not emitted:
+            text = done_str if done_str else ("{}" if ensure_non_empty else "")
+            return self._emit_args_delta(tool_index, text)
+        if done_str and done_str.startswith(emitted) and len(done_str) > len(emitted):
+            return self._emit_args_delta(tool_index, done_str[len(emitted):])
+        return []
+
+    def finalize_empty_tool_args(self) -> list[dict]:
+        chunks: list[dict] = []
+        for idx in range(self.next_tool_index):
+            if self._tool_args_emitted.get(idx, "") == "":
+                chunks.extend(self._emit_args_delta(idx, "{}"))
+        return chunks
+
+    def _output_item_added(self, event: dict) -> list[dict]:
+        item = event.get("item")
+        if not isinstance(item, dict) or item.get("type") != "function_call":
+            return []
+        _, chunks = self._announce_tool(item, event.get("output_index"))
+        return chunks
+
+    def _output_item_done(self, event: dict) -> list[dict]:
+        item = event.get("item")
+        if not isinstance(item, dict) or item.get("type") != "function_call":
+            return []
+        tool_index, chunks = self._announce_tool(item, event.get("output_index"))
+        chunks.extend(
+            self._reconcile_done_args(
+                tool_index, item.get("arguments"), ensure_non_empty=True
+            )
+        )
+        return chunks
+
+    def _arguments_delta(self, event: dict) -> list[dict]:
+        arguments = event.get("delta")
+        if not isinstance(arguments, str):
+            return []
+        tool_index = self._resolve_tool_index(event)
+        if tool_index is None:
+            return []
+        return self._emit_args_delta(tool_index, arguments)
+
+    def _arguments_done(self, event: dict) -> list[dict]:
+        tool_index = self._resolve_tool_index(event)
+        if tool_index is None:
+            return []
+        return self._reconcile_done_args(
+            tool_index, event.get("arguments"), ensure_non_empty=True
+        )
+
+    def _reconcile_completed_output(self, event: dict) -> list[dict]:
+        nested = event.get("response")
+        if not isinstance(nested, dict):
+            nested = event
+        output = nested.get("output")
+        chunks: list[dict] = []
+        if isinstance(output, list):
+            for idx, item in enumerate(output):
+                if isinstance(item, dict) and item.get("type") == "function_call":
+                    tool_index, added = self._announce_tool(item, idx)
+                    chunks.extend(added)
+                    chunks.extend(
+                        self._reconcile_done_args(
+                            tool_index,
+                            item.get("arguments"),
+                            ensure_non_empty=True,
+                        )
+                    )
+        chunks.extend(self.finalize_empty_tool_args())
+        return chunks
+
+    def translate_event(self, event_name: str, event: dict) -> list[dict]:
+        """Petakan satu event SSE; kembalikan chunk Chat (bisa kosong)."""
+        event_type = event_name or event.get("type", "")
+        self.update_metadata(event)
+        if event_type == "response.output_text.delta":
+            return self._output_text_chunk(event)
+        if event_type == "response.refusal.delta":
+            return self._refusal_chunk(event)
+        if event_type == "response.output_item.added":
+            return self._output_item_added(event)
+        if event_type == "response.function_call_arguments.delta":
+            return self._arguments_delta(event)
+        if event_type == "response.function_call_arguments.done":
+            return self._arguments_done(event)
+        if event_type == "response.output_item.done":
+            return self._output_item_done(event)
+        if event_type in ("response.completed", "response.incomplete"):
+            self.update_metadata(event)
+            chunks = self._reconcile_completed_output(event)
+            chunks.append(self._completed_chunk(self._finish_reason(event)))
+            return chunks
+        if event_type == "response.failed":
+            self.update_metadata(event)
+            return [self._completed_chunk("error")]
+        return []
+
+
+def stream_closed_chunk(state: ChatStreamState) -> dict:
+    """Chunk akhir saat upstream menutup stream tanpa response.completed."""
+    delta: dict = {}
+    if state.first_chunk:
+        delta["role"] = "assistant"
+    finish = "tool_calls" if state.function_called else "stop"
+    chunk = state.build_chunk(delta, finish)
+    chunk["usage"] = state.usage
+    return chunk
+
+
+def stream_done_chunk(state: ChatStreamState) -> dict:
+    """Chunk akhir saat upstream mengirim [DONE] tanpa response.completed."""
+    finish = "tool_calls" if state.function_called else "stop"
+    chunk = state.build_chunk({}, finish)
+    chunk["usage"] = state.usage
+    return chunk

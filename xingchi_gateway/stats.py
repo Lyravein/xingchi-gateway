@@ -16,7 +16,13 @@ from datetime import date, datetime, timedelta, timezone
 _LOCK = threading.Lock()
 MAX_BYTES = 5_000_000
 RECENT_LIMIT = 20
-_ZERO = {"count": 0, "errors": 0, "prompt_tokens": 0, "completion_tokens": 0}
+_ZERO = {
+    "count": 0,
+    "errors": 0,
+    "compacted": 0,
+    "prompt_tokens": 0,
+    "completion_tokens": 0,
+}
 
 def _path(config) -> str:
     value = getattr(config, "stats_file", "")
@@ -94,6 +100,8 @@ def _add(bucket: dict, entry: dict) -> None:
         status = entry.get("status")
         if isinstance(status, int) and status >= 400:
             row["errors"] += 1
+        if _int(entry.get("compacted")) > 0:
+            row["compacted"] += 1
         row["prompt_tokens"] += _int(entry.get("prompt_tokens"))
         row["completion_tokens"] += _int(entry.get("completion_tokens"))
 

@@ -104,6 +104,14 @@ def handle_admin(handler, keystore: KeyStore) -> bool:
         if len(parts) == 7 and parts[5] == "keys" and handler.command == "DELETE":
             delete_key(handler, keystore, slug, unquote(parts[6]))
             return True
+        if (
+            len(parts) == 8
+            and parts[5] == "keys"
+            and parts[7] == "reset-cooldown"
+            and handler.command == "POST"
+        ):
+            reset_key_cooldown(handler, keystore, slug, unquote(parts[6]))
+            return True
         if len(parts) == 6 and parts[5] == "keys" and handler.command == "POST":
             add_key(handler, keystore, slug)
             return True
@@ -296,6 +304,19 @@ def delete_key(handler, keystore: KeyStore, slug: str, key_id: str) -> None:
         handler.send_json(200, {"deleted": True})
     else:
         handler.send_error_body(404, "not_found", "not_found", "Key or group not found")
+
+
+def reset_key_cooldown(handler, keystore: KeyStore, slug: str, key_id: str) -> None:
+    group = keystore.get_group(slug)
+    if not group:
+        handler.send_error_body(404, "not_found", "not_found", "Group not found")
+        return
+    keys = group.get("keys") or []
+    if not any(isinstance(k, dict) and k.get("id") == key_id for k in keys):
+        handler.send_error_body(404, "not_found", "not_found", "Key not found")
+        return
+    keystore.mark_key_healthy(key_id)
+    handler.send_json(200, {"reset": True})
 
 
 def delete_group(handler, keystore: KeyStore, slug: str) -> None:

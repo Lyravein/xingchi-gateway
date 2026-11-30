@@ -499,3 +499,51 @@ class CompactionTests(GatewayTestCase):
             up.shutdown()
             up.server_close()
             up_thread.join(timeout=2)
+
+    def test_56_compact_max_chars_summarizes_old_tool_outputs_first(self):
+        items = [
+            {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "TUJUAN_AWAL_PENTING"}],
+            },
+            {
+                "type": "function_call",
+                "call_id": "call_big_1",
+                "name": "read_file",
+                "arguments": '{"path":"big1.txt"}',
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "call_big_1",
+                "output": "X" * 1500,
+            },
+            {
+                "type": "function_call",
+                "call_id": "call_big_2",
+                "name": "read_file",
+                "arguments": '{"path":"big2.txt"}',
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "call_big_2",
+                "output": "Y" * 1500,
+            },
+            {
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "ANALISIS_AWAL_UTUH"}],
+            },
+            *_build_responses_items(10),
+        ]
+        compacted, folded = compact_input_items(
+            items,
+            max_items=8,
+            mode="fold",
+            tool_max_chars=4000,
+            compact_max_chars=1200,
+        )
+        self.assertGreater(folded, 0)
+        transcript = compacted[0]["content"][0]["text"]
+        self.assertLessEqual(len(transcript), 1200)
+        self.assertIn("TUJUAN_AWAL_PENTING", transcript)
+        self.assertIn("ANALISIS_AWAL_UTUH", transcript)
+        self.assertIn("omitted earlier output", transcript)

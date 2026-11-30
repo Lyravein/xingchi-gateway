@@ -82,22 +82,29 @@ def _json_compact(value) -> str:
         return str(value)
 
 
-def _render_item(item, tool_max_chars: int) -> str:
+def _render_entry(item, tool_max_chars: int) -> tuple[str, bool, str, int]:
+    """Render satu item menjadi (teks, is_tool_output, call_id, raw_output_len)."""
     if isinstance(item, str):
-        return f"[User]: {item}" if item else ""
+        return (f"[User]: {item}" if item else ""), False, "", 0
     if not isinstance(item, dict):
-        return _clamp_middle(str(item), tool_max_chars)
+        return _clamp_middle(str(item), tool_max_chars), False, "", 0
 
     item_type = item.get("type")
     if item_type == "function_call":
         name = item.get("name") or ""
         arguments = _json_compact(item.get("arguments", ""))
-        return f"[Assistant tool_call {name}({arguments})]"
+        return f"Assistant called tool `{name}` with args: {arguments}", False, "", 0
 
     if item_type == "function_call_output":
         call_id = item.get("call_id") or ""
-        output = _clamp_middle(_json_compact(item.get("output", "")), tool_max_chars)
-        return f"[Tool result ({call_id}): {output}]"
+        raw_output = _json_compact(item.get("output", ""))
+        clamped = _clamp_middle(raw_output, tool_max_chars)
+        return (
+            f"Tool output ({call_id}): {clamped}",
+            True,
+            call_id,
+            len(raw_output),
+        )
 
     if item_type == "reasoning":
         summary = item.get("summary")
@@ -109,20 +116,20 @@ def _render_item(item, tool_max_chars: int) -> str:
             ]
             joined = "".join(texts).strip()
             if joined:
-                return f"[Reasoning]: {joined}"
-        return ""
+                return f"[Reasoning]: {joined}", False, "", 0
+        return "", False, "", 0
 
     role = item.get("role")
     text = _extract_item_text(item.get("content", ""))
     if role == "user":
-        return f"[User]: {text}" if text else ""
+        return (f"[User]: {text}" if text else ""), False, "", 0
     if role == "assistant":
-        return f"[Assistant]: {text}" if text else ""
+        return (f"[Assistant]: {text}" if text else ""), False, "", 0
     if role in ("system", "developer"):
-        return f"[System]: {text}" if text else ""
+        return (f"[System]: {text}" if text else ""), False, "", 0
 
     raw = _json_compact(item)
-    return _clamp_middle(raw, tool_max_chars)
+    return _clamp_middle(raw, tool_max_chars), False, "", 0
 
 
 def _find_clean_cut(items: list, target_cut: int) -> int:
@@ -161,24 +168,83 @@ def _find_clean_cut(items: list, target_cut: int) -> int:
     return cut
 
 
-def _folded_message(items: list, cut: int, tool_max_chars: int) -> dict:
-    lines = []
+def _joined_length(entries: list[list]) -> int:
+    if not entries:
+        return 0
+    return sum(len(entry[0]) for entry in entries) + 2 * (len(entries) - 1)
+
+
+def _apply_char_budget(entries: list[list], max_chars: int) -> list[str]:
+    if max_chars <= 0 or _joined_length(entries) <= max_chars:
+        return [entry[0] for entry in entries]
+
+    # Fase 1: ringkas output tool paling tua terlebih dahulu menjadi 1 baris
+    for entry in entries:
+        if entry[1]:
+            call_id, raw_len = entry[2], entry[3]
+            entry[0] = f"Tool output ({call_id}): [omitted earlier output, {raw_len} chars]"
+            if _joined_length(entries) <= max_chars:
+                return [e[0] for e in entries]
+
+    # Fase 2: clamp entri panjang paling tua jika masih melewati budget
+    for entry in entries:
+        if len(entry[0]) > 800:
+            entry[0] = _clamp_middle(entry[0], 800)
+            if _joined_length(entries) <= max_chars:
+                return [e[0] for e in entries]
+
+    # Fase 3: pertahankan entri pertama (tujuan awal) + entri terbaru yang muat
+    if len(entries) <= 2:
+        return [_clamp_middle(e[0], max(100, max_chars // max(1, len(entries)))) for e in entries]
+
+    first = entries[0][0]
+    tail_texts: list[str] = []
+    budget = max_chars - len(first) - 48
+    for entry in reversed(entries[1:]):
+        text = entry[0]
+        cost = len(text) + 2
+        if budget - cost < 0 and tail_texts:
+            break
+        tail_texts.append(text)
+        budget -= cost
+    tail_texts.reverse()
+    dropped = max(0, len(entries) - 1 - len(tail_texts))
+    if dropped > 0:
+        return [first, f"[... omitted {dropped} older items ...]", *tail_texts]
+    return [first, *tail_texts]
+
+
+def _folded_message(
+    items: list, cut: int, tool_max_chars: int, compact_max_chars: int = 60000
+) -> dict:
+    entries: list[list] = []
     for item in items[:cut]:
-        rendered = _render_item(item, tool_max_chars)
+        rendered, is_tool_output, call_id, raw_len = _render_entry(
+            item, tool_max_chars
+        )
         if rendered:
-            lines.append(rendered)
-    body = "\n\n".join(lines) if lines else "(empty)"
+            entries.append([rendered, is_tool_output, call_id, raw_len])
+    header = (
+        f"[Earlier conversation history ({cut} items compacted to stay "
+        "within upstream message limits). Use the structured tool-calling API "
+        "for any tool calls; do not imitate this summary format.]\n\n"
+    )
+    if not entries:
+        body = "(empty)"
+    else:
+        body_budget = (
+            max(400, compact_max_chars - len(header))
+            if compact_max_chars > 0
+            else 0
+        )
+        lines = _apply_char_budget(entries, body_budget)
+        body = "\n\n".join(lines)
     return {
         "role": "user",
         "content": [
             {
                 "type": "input_text",
-                "text": (
-                    f"[Earlier conversation history ({cut} items compacted to stay "
-                    "within upstream message limits). Continue using both this "
-                    "history and the recent messages that follow.]\n\n"
-                    + body
-                ),
+                "text": header + body,
             }
         ],
     }
@@ -189,6 +255,7 @@ def compact_input_items(
     max_items: int,
     mode: str = "fold",
     tool_max_chars: int = 4000,
+    compact_max_chars: int = 60000,
 ) -> tuple[list, int]:
     """Ringkas atau pangkas item input awal bila jumlahnya melampaui max_items."""
     if (
@@ -203,7 +270,9 @@ def compact_input_items(
     total = len(items)
     if keep_budget <= 0:
         if mode == "fold":
-            return [_folded_message(items, total, tool_max_chars)], total
+            return [
+                _folded_message(items, total, tool_max_chars, compact_max_chars)
+            ], total
         return items[-1:], total - 1
 
     min_fold = total - keep_budget
@@ -226,7 +295,9 @@ def compact_input_items(
             cut = fallback
         return items[cut:], cut
 
-    return [_folded_message(items, cut, tool_max_chars)] + items[cut:], cut
+    return [
+        _folded_message(items, cut, tool_max_chars, compact_max_chars)
+    ] + items[cut:], cut
 
 
 def compact_responses_body(
@@ -234,6 +305,7 @@ def compact_responses_body(
     max_items: int,
     mode: str = "fold",
     tool_max_chars: int = 4000,
+    compact_max_chars: int = 60000,
 ) -> tuple[dict, int]:
     """Kompakasi array input pada payload Responses API bila diperlukan."""
     if not isinstance(body, dict) or not isinstance(body.get("input"), list):
@@ -243,6 +315,7 @@ def compact_responses_body(
         max_items=max_items,
         mode=mode,
         tool_max_chars=tool_max_chars,
+        compact_max_chars=compact_max_chars,
     )
     if folded == 0:
         return body, 0

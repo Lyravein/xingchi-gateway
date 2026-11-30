@@ -244,3 +244,36 @@ class StatsTests(GatewayTestCase):
             self.assertEqual(today_gpt["count"], 2)
             self.assertEqual(today_gpt["prompt_tokens"], 12)
             self.assertEqual(today_gpt["completion_tokens"], 5)
+
+    def test_58_stats_tracks_compacted_requests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "stats.jsonl")
+            config = create_config(
+                api_key=UPSTREAM_KEY,
+                base_url=self.base_url,
+                keys_file=self.keys_path,
+                stats_file=path,
+            )
+            stats.record(config, {
+                "ts": "2026-11-20T01:00:00Z",
+                "group": "gpt",
+                "model": "m",
+                "status": 200,
+                "compacted": 30,
+                "prompt_tokens": 100,
+                "completion_tokens": 10,
+            })
+            stats.record(config, {
+                "ts": "2026-11-20T02:00:00Z",
+                "group": "gpt",
+                "model": "m",
+                "status": 200,
+                "compacted": 0,
+                "prompt_tokens": 50,
+                "completion_tokens": 5,
+            })
+            summary = stats.summarize(
+                config, now=datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+            )
+            self.assertEqual(summary["today"]["groups"]["gpt"]["compacted"], 1)
+            self.assertEqual(summary["last_7_days"]["groups"]["gpt"]["compacted"], 1)

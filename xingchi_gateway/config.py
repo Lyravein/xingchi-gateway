@@ -17,6 +17,7 @@ DEFAULT_MAX_INPUT_ITEMS = 90
 DEFAULT_INPUT_COMPACT_MODE = "fold"
 VALID_COMPACT_MODES = {"fold", "drop", "off"}
 DEFAULT_COMPACT_TOOL_MAX_CHARS = 4000
+DEFAULT_COMPACT_MAX_CHARS = 60000
 DEFAULT_MAX_REQUEST_BODY = 16 * 1024 * 1024
 DEFAULT_KEY_COOLDOWN_SECONDS = 60.0
 _TRUE_VALUES = {"1", "true", "yes"}
@@ -39,6 +40,7 @@ class GatewayConfig:
     max_input_items: int = DEFAULT_MAX_INPUT_ITEMS
     input_compact_mode: str = DEFAULT_INPUT_COMPACT_MODE
     compact_tool_max_chars: int = DEFAULT_COMPACT_TOOL_MAX_CHARS
+    compact_max_chars: int = DEFAULT_COMPACT_MAX_CHARS
     max_request_body: int = DEFAULT_MAX_REQUEST_BODY
     key_cooldown_seconds: float = DEFAULT_KEY_COOLDOWN_SECONDS
 
@@ -219,6 +221,9 @@ def config_from_env() -> GatewayConfig:
         compact_tool_max_chars=_env_non_negative_int(
             None, "GATEWAY_COMPACT_TOOL_MAX_CHARS", DEFAULT_COMPACT_TOOL_MAX_CHARS
         ),
+        compact_max_chars=_env_non_negative_int(
+            None, "GATEWAY_COMPACT_MAX_CHARS", DEFAULT_COMPACT_MAX_CHARS
+        ),
         max_request_body=_env_positive_int(
             None, "GATEWAY_MAX_REQUEST_BODY", DEFAULT_MAX_REQUEST_BODY
         ),
@@ -273,6 +278,7 @@ def create_config(
     max_input_items: int | None = None,
     input_compact_mode: str | None = None,
     compact_tool_max_chars: int | None = None,
+    compact_max_chars: int | None = None,
     max_request_body: int | None = None,
     key_cooldown_seconds: float | None = None,
 ) -> GatewayConfig:
@@ -325,6 +331,11 @@ def create_config(
             compact_tool_max_chars,
             "GATEWAY_COMPACT_TOOL_MAX_CHARS",
             DEFAULT_COMPACT_TOOL_MAX_CHARS,
+        ),
+        compact_max_chars=_env_non_negative_int(
+            compact_max_chars,
+            "GATEWAY_COMPACT_MAX_CHARS",
+            DEFAULT_COMPACT_MAX_CHARS,
         ),
         max_request_body=_env_positive_int(
             max_request_body,

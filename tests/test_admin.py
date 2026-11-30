@@ -162,3 +162,38 @@ class AdminTests(GatewayTestCase):
         protocol, detected = detect_protocol(DummyHandler(), "test-key")
         self.assertEqual(protocol, "responses")
         self.assertFalse(detected)
+
+    def test_57_admin_reset_cooldown_endpoint_and_ui_controls(self):
+        server, thread = self.start_admin_server("admin-secret-test")
+        try:
+            store = server.keystore
+            store.add_group("gpt", "GPT", "responses")
+            k1 = store.add_key("gpt", "test-key-bukan-asli-1", "satu")
+            store.mark_key_failed(k1["id"], 120.0)
+            self.assertGreater(store.cooldown_remaining(k1["id"]), 0)
+
+            port = server.server_address[1]
+            status, body = self.request_port(
+                port,
+                "POST",
+                f"/admin/api/groups/gpt/keys/{k1['id']}/reset-cooldown",
+                authorization="admin-secret-test",
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), {"reset": True})
+            self.assertEqual(store.cooldown_remaining(k1["id"]), 0)
+
+            status404, _ = self.request_port(
+                port,
+                "POST",
+                "/admin/api/groups/gpt/keys/missing-id/reset-cooldown",
+                authorization="admin-secret-test",
+            )
+            self.assertEqual(status404, 404)
+        finally:
+            self.stop_admin_server(server, thread)
+
+        page = ADMIN_HTML_PATH.read_text(encoding="utf-8")
+        self.assertIn("refreshBtn", page)
+        self.assertIn("resetCooldown", page)
+        self.assertIn("7 hari terakhir", page)
