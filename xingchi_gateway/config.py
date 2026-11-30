@@ -20,6 +20,7 @@ DEFAULT_COMPACT_TOOL_MAX_CHARS = 4000
 DEFAULT_COMPACT_MAX_CHARS = 60000
 DEFAULT_MAX_REQUEST_BODY = 16 * 1024 * 1024
 DEFAULT_KEY_COOLDOWN_SECONDS = 60.0
+DEFAULT_SSE_KEEPALIVE_SECONDS = 15.0
 _TRUE_VALUES = {"1", "true", "yes"}
 
 @dataclass(frozen=True)
@@ -43,6 +44,7 @@ class GatewayConfig:
     compact_max_chars: int = DEFAULT_COMPACT_MAX_CHARS
     max_request_body: int = DEFAULT_MAX_REQUEST_BODY
     key_cooldown_seconds: float = DEFAULT_KEY_COOLDOWN_SECONDS
+    sse_keepalive_seconds: float = DEFAULT_SSE_KEEPALIVE_SECONDS
 
 
 def load_dotenv(path: str = ".env") -> None:
@@ -230,6 +232,9 @@ def config_from_env() -> GatewayConfig:
         key_cooldown_seconds=_env_non_negative_float(
             None, "GATEWAY_KEY_COOLDOWN_SECONDS", DEFAULT_KEY_COOLDOWN_SECONDS
         ),
+        sse_keepalive_seconds=_env_non_negative_float(
+            None, "GATEWAY_SSE_KEEPALIVE_SECONDS", DEFAULT_SSE_KEEPALIVE_SECONDS
+        ),
     )
 
 
@@ -281,6 +286,7 @@ def create_config(
     compact_max_chars: int | None = None,
     max_request_body: int | None = None,
     key_cooldown_seconds: float | None = None,
+    sse_keepalive_seconds: float | None = None,
 ) -> GatewayConfig:
     env_api_key = os.environ.get("XINGCHI_API_KEY", "")
     resolved_api_key = (env_api_key if api_key is None else api_key).strip()
@@ -346,5 +352,10 @@ def create_config(
             key_cooldown_seconds,
             "GATEWAY_KEY_COOLDOWN_SECONDS",
             DEFAULT_KEY_COOLDOWN_SECONDS,
+        ),
+        sse_keepalive_seconds=_env_non_negative_float(
+            sse_keepalive_seconds,
+            "GATEWAY_SSE_KEEPALIVE_SECONDS",
+            DEFAULT_SSE_KEEPALIVE_SECONDS,
         ),
     )

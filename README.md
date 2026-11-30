@@ -75,6 +75,7 @@ All settings are read from environment variables (or `.env` in the working direc
 | `GATEWAY_HOST` | `127.0.0.1` | Bind host |
 | `GATEWAY_PORT` | `8789` | Bind port (`1` to `65535`) |
 | `GATEWAY_UPSTREAM_TIMEOUT` | `300` | Upstream request timeout in seconds |
+| `GATEWAY_SSE_KEEPALIVE_SECONDS` | `15` | Interval in seconds for `: keepalive` SSE comments during upstream silence (`0` disables) |
 | `GATEWAY_API_KEY` | `""` | Optional Bearer token required for inference and `/models` routes |
 | `GATEWAY_KEYS_FILE` | `keys.json` | Path to multi-key JSON store (`0600` permissions) |
 | `GATEWAY_ADMIN_TOKEN` | `""` | Bearer token enabling `/admin` and `/admin/api/*` |

@@ -46,6 +46,18 @@ def response_created_value(value) -> int:
     return 0
 
 
+_READINESS_EVENTS = frozenset(
+    {
+        "response.created",
+        "response.in_progress",
+        "response.reasoning_summary_part.added",
+        "response.reasoning_summary_part.done",
+        "response.reasoning_summary_text.delta",
+        "response.reasoning_text.delta",
+    }
+)
+
+
 class ChatStreamState:
     """State murni untuk memetakan event SSE Responses menjadi chunk Chat."""
 
@@ -60,10 +72,19 @@ class ChatStreamState:
         }
         self.first_chunk = True
         self.function_called = False
+        self.text_chars = 0
+        self.refusal_chars = 0
         self.tool_index_by_item: dict[str, int] = {}
         self.tool_index_by_output: dict[int, int] = {}
         self._tool_args_emitted: dict[int, str] = {}
+        self._text_emitted: dict[tuple[int, int], str] = {}
+        self._refusal_emitted: dict[tuple[int, int], str] = {}
+        self._unkeyed_text_emitted = ""
+        self._unkeyed_refusal_emitted = ""
         self.next_tool_index = 0
+
+    def has_useful_output(self) -> bool:
+        return self.function_called or self.text_chars > 0 or self.refusal_chars > 0
 
     def update_metadata(self, data: dict) -> None:
         nested = data.get("response")
@@ -128,21 +149,129 @@ class ChatStreamState:
         chunk["usage"] = self.usage
         return chunk
 
+    def _ensure_started(self) -> list[dict]:
+        if not self.first_chunk:
+            return []
+        delta = self._delta()
+        delta["content"] = ""
+        return [self.build_chunk(delta)]
+
+    @staticmethod
+    def _content_key(
+        event: dict, output_index_override: int | None = None
+    ) -> tuple[int, int] | None:
+        out_idx = (
+            output_index_override
+            if output_index_override is not None
+            else event.get("output_index")
+        )
+        if not isinstance(out_idx, int) or isinstance(out_idx, bool):
+            return None
+        content_idx = event.get("content_index", 0)
+        if not isinstance(content_idx, int) or isinstance(content_idx, bool):
+            content_idx = 0
+        return (out_idx, content_idx)
+
+    def _emit_text(
+        self,
+        key: tuple[int, int] | None,
+        text: str,
+        is_refusal: bool = False,
+    ) -> list[dict]:
+        if not text:
+            return []
+        if is_refusal:
+            self.refusal_chars += len(text)
+            if key is not None:
+                self._refusal_emitted[key] = self._refusal_emitted.get(key, "") + text
+            else:
+                self._unkeyed_refusal_emitted += text
+        else:
+            self.text_chars += len(text)
+            if key is not None:
+                self._text_emitted[key] = self._text_emitted.get(key, "") + text
+            else:
+                self._unkeyed_text_emitted += text
+        delta = self._delta()
+        delta["refusal" if is_refusal else "content"] = text
+        return [self.build_chunk(delta)]
+
+    def _reconcile_done_text(
+        self,
+        key: tuple[int, int] | None,
+        full_text: object,
+        is_refusal: bool = False,
+    ) -> list[dict]:
+        if not isinstance(full_text, str) or not full_text:
+            return []
+        store = self._refusal_emitted if is_refusal else self._text_emitted
+        unkeyed = (
+            self._unkeyed_refusal_emitted if is_refusal else self._unkeyed_text_emitted
+        )
+        emitted = store.get(key, "") if key is not None else ""
+        if not emitted and unkeyed and not store:
+            emitted = unkeyed
+            if key is not None:
+                store[key] = unkeyed
+                if is_refusal:
+                    self._unkeyed_refusal_emitted = ""
+                else:
+                    self._unkeyed_text_emitted = ""
+        if not emitted:
+            return self._emit_text(key, full_text, is_refusal=is_refusal)
+        if full_text.startswith(emitted) and len(full_text) > len(emitted):
+            return self._emit_text(
+                key, full_text[len(emitted):], is_refusal=is_refusal
+            )
+        return []
+
     def _output_text_chunk(self, event: dict) -> list[dict]:
         text = event.get("delta")
         if not isinstance(text, str):
             return []
-        delta = self._delta()
-        delta["content"] = text
-        return [self.build_chunk(delta)]
+        return self._emit_text(self._content_key(event), text, is_refusal=False)
+
+    def _output_text_done(self, event: dict) -> list[dict]:
+        return self._reconcile_done_text(
+            self._content_key(event), event.get("text"), is_refusal=False
+        )
 
     def _refusal_chunk(self, event: dict) -> list[dict]:
         text = event.get("delta")
         if not isinstance(text, str):
             return []
-        delta = self._delta()
-        delta["refusal"] = text
-        return [self.build_chunk(delta)]
+        return self._emit_text(self._content_key(event), text, is_refusal=True)
+
+    def _refusal_done(self, event: dict) -> list[dict]:
+        return self._reconcile_done_text(
+            self._content_key(event), event.get("refusal"), is_refusal=True
+        )
+
+    def _reconcile_message_item(
+        self, item: dict, output_index: int | None
+    ) -> list[dict]:
+        content = item.get("content")
+        if not isinstance(content, list):
+            return []
+        chunks: list[dict] = []
+        for c_idx, part in enumerate(content):
+            if not isinstance(part, dict):
+                continue
+            key = (
+                (output_index, c_idx)
+                if isinstance(output_index, int) and not isinstance(output_index, bool)
+                else None
+            )
+            part_type = part.get("type")
+            if part_type == "output_text":
+                chunks.extend(
+                    self._reconcile_done_text(key, part.get("text"), is_refusal=False)
+                )
+            elif part_type == "refusal":
+                chunks.extend(
+                    self._reconcile_done_text(key, part.get("refusal"), is_refusal=True)
+                )
+        return chunks
 
     def _find_registered_tool(self, item: dict, output_index) -> int | None:
         item_id = item.get("id")
@@ -265,14 +394,28 @@ class ChatStreamState:
 
     def _output_item_added(self, event: dict) -> list[dict]:
         item = event.get("item")
-        if not isinstance(item, dict) or item.get("type") != "function_call":
+        if not isinstance(item, dict):
             return []
-        _, chunks = self._announce_tool(item, event.get("output_index"))
-        return chunks
+        item_type = item.get("type")
+        if item_type == "function_call":
+            _, chunks = self._announce_tool(item, event.get("output_index"))
+            return chunks
+        if item_type in ("reasoning", "message"):
+            return self._ensure_started()
+        return []
 
     def _output_item_done(self, event: dict) -> list[dict]:
         item = event.get("item")
-        if not isinstance(item, dict) or item.get("type") != "function_call":
+        if not isinstance(item, dict):
+            return []
+        item_type = item.get("type")
+        if item_type == "message":
+            out_idx = event.get("output_index")
+            return self._reconcile_message_item(
+                item,
+                out_idx if isinstance(out_idx, int) and not isinstance(out_idx, bool) else None,
+            )
+        if item_type != "function_call":
             return []
         tool_index, chunks = self._announce_tool(item, event.get("output_index"))
         chunks.extend(
@@ -307,7 +450,12 @@ class ChatStreamState:
         chunks: list[dict] = []
         if isinstance(output, list):
             for idx, item in enumerate(output):
-                if isinstance(item, dict) and item.get("type") == "function_call":
+                if not isinstance(item, dict):
+                    continue
+                item_type = item.get("type")
+                if item_type == "message":
+                    chunks.extend(self._reconcile_message_item(item, idx))
+                elif item_type == "function_call":
                     tool_index, added = self._announce_tool(item, idx)
                     chunks.extend(added)
                     chunks.extend(
@@ -324,10 +472,16 @@ class ChatStreamState:
         """Petakan satu event SSE; kembalikan chunk Chat (bisa kosong)."""
         event_type = event_name or event.get("type", "")
         self.update_metadata(event)
+        if event_type in _READINESS_EVENTS:
+            return self._ensure_started()
         if event_type == "response.output_text.delta":
             return self._output_text_chunk(event)
+        if event_type == "response.output_text.done":
+            return self._output_text_done(event)
         if event_type == "response.refusal.delta":
             return self._refusal_chunk(event)
+        if event_type == "response.refusal.done":
+            return self._refusal_done(event)
         if event_type == "response.output_item.added":
             return self._output_item_added(event)
         if event_type == "response.function_call_arguments.delta":

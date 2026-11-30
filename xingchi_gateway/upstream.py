@@ -46,6 +46,15 @@ class UpstreamFailure(Exception):
     error_type: str = "upstream_error"
 
 
+class UpstreamStreamError(Exception):
+    """Kegagalan jaringan/timeout saat membaca body SSE upstream."""
+
+    def __init__(self, reason: str, detail: str = ""):
+        super().__init__(detail or reason)
+        self.reason = reason
+        self.detail = detail
+
+
 def upstream_headers(config: GatewayConfig, api_key: str | None = None) -> dict:
     secret = config.api_key if api_key is None else api_key
     return {
@@ -302,6 +311,16 @@ def request_upstream(
     return response
 
 
+def _classify_stream_error(exc: Exception) -> UpstreamStreamError:
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return UpstreamStreamError("upstream_timeout", str(exc) or "read timed out")
+    if isinstance(exc, http.client.IncompleteRead):
+        return UpstreamStreamError("upstream_incomplete_read", str(exc))
+    if isinstance(exc, (ConnectionResetError, BrokenPipeError, http.client.RemoteDisconnected)):
+        return UpstreamStreamError("upstream_reset", str(exc))
+    return UpstreamStreamError("upstream_read_error", str(exc))
+
+
 def read_stream_response(response):
     """Iterasi (event_name, data) dari respons SSE upstream."""
     event_name = ""
@@ -310,8 +329,8 @@ def read_stream_response(response):
     while True:
         try:
             line = response.readline()
-        except (http.client.IncompleteRead, http.client.HTTPException, OSError):
-            break
+        except (http.client.IncompleteRead, http.client.HTTPException, TimeoutError, socket.timeout, OSError) as exc:
+            raise _classify_stream_error(exc) from exc
         if not line:
             break
         line = line.rstrip(b"\r\n")
