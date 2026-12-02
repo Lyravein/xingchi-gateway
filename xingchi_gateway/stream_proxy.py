@@ -66,11 +66,13 @@ class _SseKeepalive:
         return self.write_bytes(b"data: [DONE]\n\n")
 
     def _loop(self) -> None:
-        step = min(self._interval, 1.0) if self._interval > 0 else 1.0
-        while not self._stop.wait(step):
-            if self._dead:
-                return
-            if time.monotonic() - self._last_write < self._interval:
+        if self._interval <= 0:
+            return
+        while not self._dead and not self._stop.is_set():
+            remaining = self._interval - (time.monotonic() - self._last_write)
+            if remaining > 0:
+                if self._stop.wait(remaining):
+                    return
                 continue
             with self._lock:
                 if self._dead or self._stop.is_set():
@@ -115,18 +117,22 @@ class StreamMixin:
                     if data == "[DONE]":
                         saw_done = True
                     else:
-                        try:
-                            parsed = json.loads(data)
-                        except json.JSONDecodeError:
-                            parsed = None
-                        if parsed is not None:
-                            if trace is not None:
-                                self.capture_stream_usage(trace, parsed)
-                            data = json.dumps(
-                                strip_instructions(parsed),
-                                ensure_ascii=False,
-                                separators=(",", ":"),
-                            )
+                        has_instructions = '"instructions"' in data
+                        need_usage = trace is not None and '"usage"' in data
+                        if has_instructions or need_usage:
+                            try:
+                                parsed = json.loads(data)
+                            except json.JSONDecodeError:
+                                parsed = None
+                            if parsed is not None:
+                                if need_usage:
+                                    self.capture_stream_usage(trace, parsed)
+                                if has_instructions:
+                                    data = json.dumps(
+                                        strip_instructions(parsed),
+                                        ensure_ascii=False,
+                                        separators=(",", ":"),
+                                    )
                     if not keepalive.write_bytes(f"data: {data}\n\n".encode("utf-8")):
                         disconnected = True
                         break

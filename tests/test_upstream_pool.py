@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from xingchi_gateway.config import create_config
 from xingchi_gateway.upstream import _POOL, request_upstream
 
-from .helpers import UPSTREAM_KEY, GatewayTestCase
+from .helpers import GATEWAY_KEY, UPSTREAM_KEY, GatewayTestCase
 
 
 class UpstreamPoolTests(GatewayTestCase):
@@ -80,3 +80,86 @@ class UpstreamPoolTests(GatewayTestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+    def test_65_undrained_sse_stream_does_not_poison_pool(self):
+        from xingchi_gateway.upstream import read_stream_response
+
+        received = []
+
+        class ChunkedKeepAliveSseHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                received.append(self.client_address[1])
+                self.close_connection = False
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                try:
+                    for part in (
+                        b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1"}}\n\n',
+                        b"data: [DONE]\n\n",
+                    ):
+                        self.wfile.write(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
+                        self.wfile.flush()
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except OSError:
+                    pass
+
+        up = ThreadingHTTPServer(("127.0.0.1", 0), ChunkedKeepAliveSseHandler)
+        up.daemon_threads = True
+        up_thread = threading.Thread(target=up.serve_forever, daemon=True)
+        up_thread.start()
+        host, port = up.server_address
+        config = create_config(
+            api_key=UPSTREAM_KEY,
+            base_url=f"http://{host}:{port}",
+            keys_file=self.keys_path,
+        )
+        key = ("http", host, port)
+        try:
+            r1 = request_upstream(config, "POST", "/v1/responses", b"{}")
+            for event_name, _ in read_stream_response(r1):
+                if event_name == "response.completed":
+                    break
+            r1.close()
+
+            with _POOL._lock:
+                pooled_after_undrained = len(_POOL._idle.get(key, []))
+            self.assertEqual(pooled_after_undrained, 0)
+
+            r2 = request_upstream(config, "POST", "/v1/responses", b"{}")
+            r2.read()
+            r2.close()
+            self.assertEqual(len(received), 2)
+        finally:
+            up.shutdown()
+            up.server_close()
+            up_thread.join(timeout=2)
+
+    def test_66_server_and_pool_socket_tuning(self):
+        import socket
+        from xingchi_gateway.server import GatewayHandler, GatewayServer
+
+        self.assertGreaterEqual(GatewayServer.request_queue_size, 64)
+        self.assertTrue(GatewayHandler.disable_nagle_algorithm)
+        self.assertIsNotNone(GatewayHandler.timeout)
+        self.assertGreaterEqual(_POOL.max_idle, 16)
+        self.assertGreaterEqual(_POOL.idle_ttl, 60.0)
+
+        conn, _ = _POOL.acquire("http", "127.0.0.1", self.upstream.server_address[1], 2.0)
+        try:
+            conn.connect()
+            self.assertEqual(
+                conn.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY), 1
+            )
+        finally:
+            conn.close()

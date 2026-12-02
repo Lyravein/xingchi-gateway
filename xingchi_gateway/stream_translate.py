@@ -26,11 +26,22 @@ def chat_usage_from_responses(usage) -> dict:
     prompt_tokens = usage.get("input_tokens", 0)
     completion_tokens = usage.get("output_tokens", 0)
     total_tokens = usage.get("total_tokens", prompt_tokens + completion_tokens)
-    return {
+    result: dict = {
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "total_tokens": total_tokens,
     }
+    in_details = usage.get("input_tokens_details")
+    if isinstance(in_details, dict):
+        cached = in_details.get("cached_tokens")
+        if isinstance(cached, int) and not isinstance(cached, bool):
+            result["prompt_tokens_details"] = {"cached_tokens": cached}
+    out_details = usage.get("output_tokens_details")
+    if isinstance(out_details, dict):
+        reasoning = out_details.get("reasoning_tokens")
+        if isinstance(reasoning, int) and not isinstance(reasoning, bool):
+            result["completion_tokens_details"] = {"reasoning_tokens": reasoning}
+    return result
 
 
 def response_created_value(value) -> int:
@@ -76,11 +87,16 @@ class ChatStreamState:
         self.refusal_chars = 0
         self.tool_index_by_item: dict[str, int] = {}
         self.tool_index_by_output: dict[int, int] = {}
-        self._tool_args_emitted: dict[int, str] = {}
-        self._text_emitted: dict[tuple[int, int], str] = {}
-        self._refusal_emitted: dict[tuple[int, int], str] = {}
-        self._unkeyed_text_emitted = ""
-        self._unkeyed_refusal_emitted = ""
+        self._tool_args_chunks: dict[int, list[str]] = {}
+        self._tool_args_lens: dict[int, int] = {}
+        self._text_chunks: dict[tuple[int, int], list[str]] = {}
+        self._text_lens: dict[tuple[int, int], int] = {}
+        self._refusal_chunks: dict[tuple[int, int], list[str]] = {}
+        self._refusal_lens: dict[tuple[int, int], int] = {}
+        self._unkeyed_text_chunks: list[str] = []
+        self._unkeyed_text_len = 0
+        self._unkeyed_refusal_chunks: list[str] = []
+        self._unkeyed_refusal_len = 0
         self.next_tool_index = 0
 
     def has_useful_output(self) -> bool:
@@ -204,18 +220,23 @@ class ChatStreamState:
     ) -> list[dict]:
         if not text:
             return []
+        tlen = len(text)
         if is_refusal:
-            self.refusal_chars += len(text)
+            self.refusal_chars += tlen
             if key is not None:
-                self._refusal_emitted[key] = self._refusal_emitted.get(key, "") + text
+                self._refusal_chunks.setdefault(key, []).append(text)
+                self._refusal_lens[key] = self._refusal_lens.get(key, 0) + tlen
             else:
-                self._unkeyed_refusal_emitted += text
+                self._unkeyed_refusal_chunks.append(text)
+                self._unkeyed_refusal_len += tlen
         else:
-            self.text_chars += len(text)
+            self.text_chars += tlen
             if key is not None:
-                self._text_emitted[key] = self._text_emitted.get(key, "") + text
+                self._text_chunks.setdefault(key, []).append(text)
+                self._text_lens[key] = self._text_lens.get(key, 0) + tlen
             else:
-                self._unkeyed_text_emitted += text
+                self._unkeyed_text_chunks.append(text)
+                self._unkeyed_text_len += tlen
         delta = self._delta()
         delta["refusal" if is_refusal else "content"] = text
         return [self.build_chunk(delta)]
@@ -228,24 +249,47 @@ class ChatStreamState:
     ) -> list[dict]:
         if not isinstance(full_text, str) or not full_text:
             return []
-        store = self._refusal_emitted if is_refusal else self._text_emitted
-        unkeyed = (
-            self._unkeyed_refusal_emitted if is_refusal else self._unkeyed_text_emitted
+        chunks_store = self._refusal_chunks if is_refusal else self._text_chunks
+        lens_store = self._refusal_lens if is_refusal else self._text_lens
+        unkeyed_chunks = (
+            self._unkeyed_refusal_chunks if is_refusal else self._unkeyed_text_chunks
         )
-        emitted = store.get(key, "") if key is not None else ""
-        if not emitted and unkeyed and not store:
-            emitted = unkeyed
+        unkeyed_len = (
+            self._unkeyed_refusal_len if is_refusal else self._unkeyed_text_len
+        )
+
+        emitted_len = lens_store.get(key, 0) if key is not None else 0
+        if emitted_len == 0 and unkeyed_len > 0 and not chunks_store:
+            emitted_len = unkeyed_len
             if key is not None:
-                store[key] = unkeyed
+                chunks_store[key] = list(unkeyed_chunks)
+                lens_store[key] = unkeyed_len
                 if is_refusal:
-                    self._unkeyed_refusal_emitted = ""
+                    self._unkeyed_refusal_chunks.clear()
+                    self._unkeyed_refusal_len = 0
                 else:
-                    self._unkeyed_text_emitted = ""
-        if not emitted:
+                    self._unkeyed_text_chunks.clear()
+                    self._unkeyed_text_len = 0
+            else:
+                if len(full_text) <= emitted_len:
+                    return []
+                emitted = "".join(unkeyed_chunks)
+                if full_text.startswith(emitted):
+                    return self._emit_text(
+                        key, full_text[emitted_len:], is_refusal=is_refusal
+                    )
+                return []
+
+        if emitted_len == 0:
             return self._emit_text(key, full_text, is_refusal=is_refusal)
-        if full_text.startswith(emitted) and len(full_text) > len(emitted):
+        if len(full_text) <= emitted_len:
+            return []
+        chunks = chunks_store.get(key, [])
+        emitted = "".join(chunks)
+        chunks[:] = [emitted]
+        if full_text.startswith(emitted):
             return self._emit_text(
-                key, full_text[len(emitted):], is_refusal=is_refusal
+                key, full_text[emitted_len:], is_refusal=is_refusal
             )
         return []
 
@@ -341,7 +385,8 @@ class ChatStreamState:
             initial_args = json_string(raw_args)
         else:
             initial_args = ""
-        self._tool_args_emitted[tool_index] = initial_args
+        self._tool_args_chunks[tool_index] = [initial_args] if initial_args else []
+        self._tool_args_lens[tool_index] = len(initial_args)
 
         name = item.get("name")
         delta = self._delta()
@@ -379,9 +424,8 @@ class ChatStreamState:
     def _emit_args_delta(self, tool_index: int, text: str) -> list[dict]:
         if not text:
             return []
-        self._tool_args_emitted[tool_index] = (
-            self._tool_args_emitted.get(tool_index, "") + text
-        )
+        self._tool_args_chunks.setdefault(tool_index, []).append(text)
+        self._tool_args_lens[tool_index] = self._tool_args_lens.get(tool_index, 0) + len(text)
         delta = self._delta()
         delta["tool_calls"] = [
             {
@@ -401,18 +445,23 @@ class ChatStreamState:
         else:
             done_str = ""
 
-        emitted = self._tool_args_emitted.get(tool_index, "")
-        if not emitted:
+        emitted_len = self._tool_args_lens.get(tool_index, 0)
+        if emitted_len == 0:
             text = done_str if done_str else ("{}" if ensure_non_empty else "")
             return self._emit_args_delta(tool_index, text)
-        if done_str and done_str.startswith(emitted) and len(done_str) > len(emitted):
-            return self._emit_args_delta(tool_index, done_str[len(emitted):])
+        if not done_str or len(done_str) <= emitted_len:
+            return []
+        chunks = self._tool_args_chunks.get(tool_index, [])
+        emitted = "".join(chunks)
+        chunks[:] = [emitted]
+        if done_str.startswith(emitted):
+            return self._emit_args_delta(tool_index, done_str[emitted_len:])
         return []
 
     def finalize_empty_tool_args(self) -> list[dict]:
         chunks: list[dict] = []
         for idx in range(self.next_tool_index):
-            if self._tool_args_emitted.get(idx, "") == "":
+            if self._tool_args_lens.get(idx, 0) == 0:
                 chunks.extend(self._emit_args_delta(idx, "{}"))
         return chunks
 

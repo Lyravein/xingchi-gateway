@@ -107,7 +107,7 @@ When a group has multiple keys:
 
 Upstream rejects sessions with `400` (`session_turn_limit_exceeded`) once they exceed its turn/message cap (typically 100 items):
 
-- **Agent-only proactive compaction**: When a request includes `tools` or `function_call` items and exceeds `GATEWAY_MAX_INPUT_ITEMS` (`90`), older items are folded per bucket (~30 items per step for prompt-cache stability) into a single structured transcript message while keeping recent turns and `function_call`/`function_call_output` pairs intact.
+- **Agent-only proactive compaction**: When a request includes `tools` or `function_call` items and exceeds `GATEWAY_MAX_INPUT_ITEMS` (`90`), older items are folded per bucket (~30 items per step) into append-only summary blocks (up to 3 blocks before coalescing) so earlier blocks stay byte-identical for prompt-cache stability while keeping recent turns and `function_call`/`function_call_output` pairs intact.
 - **Plain chat preservation**: Conversations without tools are sent unmodified and only trigger a 1x reactive retry if upstream returns `session_turn_limit_exceeded`.
 - **Character budget (`GATEWAY_COMPACT_MAX_CHARS`)**: If a folded transcript grows past 60k characters in 200-400+ message sessions, oldest tool outputs are summarized to 1-line placeholders first so early user and assistant messages stay intact.
 - **Tool-call integrity**: Orphan `function_call_output` items are converted to safe `user` notes, dangling `function_call` items receive a synthetic output, streaming tool arguments are recovered from `.done` / `output_item.done` / `response.completed` events without duplication, and `finish_reason: "tool_calls"` is preserved on early stream termination.
@@ -140,13 +140,13 @@ Key runtime events are logged to `stderr` (`journalctl`): `COMPACT proactive|rea
 ## Debug Dump & Usage Statistics
 
 - **Debug dumps** (`GATEWAY_DEBUG_DUMP=1`): Writes `<id>-inbound.json`, `<id>-upstream.json`, and `<id>-response.json` (`0600`) for each request, even when upstream returns `4xx`/`5xx`. Secrets are never written. Disable after debugging.
-- **Usage stats** (`stats.jsonl`): Appends one JSONL record per completed request (including `compacted` item count), rotates to `stats.jsonl.1` at 5 MB, and aggregates both files for `GET /admin/api/stats` and the `/admin` Usage tables.
+- **Usage stats** (`stats.jsonl`): Appends one JSONL record per completed request (including `compacted` item count and upstream `cached_tokens`), rotates to `stats.jsonl.1` at 5 MB, and aggregates both files for `GET /admin/api/stats` and the `/admin` Usage tables.
 
 ## Development & Testing
 
 Architecture overview and module boundaries are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-Run the full stdlib test suite (58 tests):
+Run the full stdlib test suite (78 tests):
 
 ```bash
 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost python3 -m unittest discover -s tests -t . -v

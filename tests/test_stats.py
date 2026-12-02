@@ -277,3 +277,88 @@ class StatsTests(GatewayTestCase):
             )
             self.assertEqual(summary["today"]["groups"]["gpt"]["compacted"], 1)
             self.assertEqual(summary["last_7_days"]["groups"]["gpt"]["compacted"], 1)
+
+    def test_70_stats_summarize_cache_and_invalidation(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "stats.jsonl")
+            config = create_config(
+                api_key=UPSTREAM_KEY,
+                base_url=self.base_url,
+                keys_file=self.keys_path,
+                stats_file=path,
+            )
+            stats.record(config, {
+                "ts": "2026-11-20T01:00:00Z",
+                "group": "gpt",
+                "model": "m",
+                "status": 200,
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+            })
+            now = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+            s1 = stats.summarize(config, now=now)
+            self.assertEqual(s1["today"]["groups"]["gpt"]["count"], 1)
+
+            with patch.object(stats, "_parse_entries", side_effect=AssertionError("should use cache")):
+                s2 = stats.summarize(config, now=now)
+            self.assertEqual(s2["today"]["groups"]["gpt"]["count"], 1)
+
+            stats.record(config, {
+                "ts": "2026-11-20T02:00:00Z",
+                "group": "gpt",
+                "model": "m",
+                "status": 200,
+                "prompt_tokens": 20,
+                "completion_tokens": 7,
+            })
+            s3 = stats.summarize(config, now=now)
+            self.assertEqual(s3["today"]["groups"]["gpt"]["count"], 2)
+            self.assertEqual(s3["today"]["groups"]["gpt"]["prompt_tokens"], 30)
+
+    def test_76_stats_tracks_cached_tokens_from_chat_and_responses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "stats.jsonl")
+            self.upstream.fixture["responses_payload"] = {
+                "id": "resp_cached",
+                "model": "gpt-6.1-sol",
+                "output": [],
+                "usage": {
+                    "input_tokens": 1000,
+                    "input_tokens_details": {"cached_tokens": 800},
+                    "output_tokens": 50,
+                    "output_tokens_details": {"reasoning_tokens": 20},
+                    "total_tokens": 1050,
+                },
+            }
+            server, thread = self.start_server(
+                stats_file=path, admin_token="admin-secret-test"
+            )
+            try:
+                port = server.server_address[1]
+                st1, _ = self.request_port(
+                    port, "POST", "/v1/chat/completions", CHAT_BODY,
+                    authorization=GATEWAY_KEY,
+                )
+                self.assertEqual(st1, 200)
+                st2, _ = self.request_port(
+                    port, "POST", "/v1/responses", RESPONSES_BODY,
+                    authorization=GATEWAY_KEY,
+                )
+                self.assertEqual(st2, 200)
+
+                st3, body = self.request_port(
+                    port, "GET", "/admin/api/stats",
+                    authorization="admin-secret-test",
+                )
+                self.assertEqual(st3, 200)
+                summary = json.loads(body)
+                self.assertEqual(
+                    summary["today"]["groups"]["default"]["cached_tokens"], 1600
+                )
+                self.assertEqual(
+                    summary["last_7_days"]["models"]["gpt-6.1-sol"]["cached_tokens"], 1600
+                )
+            finally:
+                self.stop_admin_server(server, thread)

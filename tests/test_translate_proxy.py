@@ -714,3 +714,90 @@ class TranslateProxyTests(GatewayTestCase):
             }
         )
         self.assertEqual(t_explicit["prompt_cache_key"], "custom-session-42")
+
+    def test_71_chat_skips_redundant_sanitize_and_strip(self):
+        from unittest.mock import patch
+        from xingchi_gateway import proxy
+        from xingchi_gateway.translate import sanitize_tool_pairs_checked
+
+        items = [
+            {"type": "function_call", "call_id": "c1", "name": "ls", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+        ]
+        cleaned, changed = sanitize_tool_pairs_checked(items)
+        self.assertFalse(changed)
+        self.assertIs(cleaned, items)
+
+        self.upstream.fixture["responses_payload"] = {
+            "id": "resp_once",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+            "usage": {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3},
+        }
+        with patch("xingchi_gateway.proxy.sanitize_tool_pairs_checked", side_effect=AssertionError("redundant")),              patch("xingchi_gateway.proxy.strip_instructions", side_effect=AssertionError("redundant")):
+            status, _, _ = self.post_chat(
+                {"model": "gpt-6.1-sol", "messages": [{"role": "user", "content": "Hi"}]}
+            )
+        self.assertEqual(status, 200)
+
+    def test_75_responses_passthrough_auto_derives_prompt_cache_key(self):
+        self.upstream.fixture["responses_payload"] = {
+            "id": "resp_pc",
+            "output": [],
+            "usage": {},
+        }
+        st1, _, _ = self.request(
+            "POST",
+            "/v1/responses",
+            {
+                "model": "gpt-6.1-sol",
+                "instructions": "Instruksi stabil",
+                "input": [{"role": "user", "content": [{"type": "input_text", "text": "Mulai sesi X"}]}],
+            },
+        )
+        self.assertEqual(st1, 200)
+        sent1 = json.loads(self.upstream.requests[-1]["body"].decode("utf-8"))
+
+        st2, _, _ = self.request(
+            "POST",
+            "/v1/responses",
+            {
+                "model": "gpt-6.1-sol",
+                "instructions": "Instruksi stabil",
+                "input": [
+                    {"role": "user", "content": [{"type": "input_text", "text": "Mulai sesi X"}]},
+                    {"role": "assistant", "content": [{"type": "output_text", "text": "Oke"}]},
+                    {"role": "user", "content": [{"type": "input_text", "text": "Lanjut"}]},
+                ],
+            },
+        )
+        self.assertEqual(st2, 200)
+        sent2 = json.loads(self.upstream.requests[-1]["body"].decode("utf-8"))
+
+        self.assertIn("prompt_cache_key", sent1)
+        self.assertTrue(sent1["prompt_cache_key"].startswith("xc_"))
+        self.assertEqual(sent1["prompt_cache_key"], sent2["prompt_cache_key"])
+
+    def test_77_usage_forwards_cached_and_reasoning_details(self):
+        self.upstream.fixture["responses_payload"] = {
+            "id": "resp_details",
+            "model": "gpt-6.1-sol",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+            "usage": {
+                "input_tokens": 500,
+                "input_tokens_details": {"cached_tokens": 400},
+                "output_tokens": 30,
+                "output_tokens_details": {"reasoning_tokens": 12},
+                "total_tokens": 530,
+            },
+        }
+        status, _, body = self.post_chat(
+            {"model": "gpt-6.1-sol", "messages": [{"role": "user", "content": "Hi"}]}
+        )
+        self.assertEqual(status, 200)
+        payload = self.parse_json(body)
+        self.assertEqual(
+            payload["usage"]["prompt_tokens_details"], {"cached_tokens": 400}
+        )
+        self.assertEqual(
+            payload["usage"]["completion_tokens_details"], {"reasoning_tokens": 12}
+        )

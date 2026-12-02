@@ -223,10 +223,10 @@ def _translate_response_format(value) -> dict | None:
     return None
 
 
-def sanitize_tool_pairs(items: list) -> list:
-    """Pastikan pasangan function_call dan function_call_output selalu valid."""
+def sanitize_tool_pairs_checked(items: list) -> tuple[list, bool]:
+    """Pastikan pasangan function_call/output valid; kembalikan (items, changed)."""
     if not isinstance(items, list):
-        return items
+        return items, False
 
     seen_calls: set[str] = set()
     answered_calls: set[str] = set()
@@ -246,6 +246,7 @@ def sanitize_tool_pairs(items: list) -> list:
     sanitized: list = []
     emitted_calls: set[str] = set()
     emitted_outputs: set[str] = set()
+    changed = False
     for idx, item in enumerate(items):
         if not isinstance(item, dict):
             sanitized.append(item)
@@ -258,12 +259,18 @@ def sanitize_tool_pairs(items: list) -> list:
                 if isinstance(raw_cid, str) and raw_cid
                 else f"call_hist_{idx}"
             )
-            cleaned = dict(item)
-            cleaned["call_id"] = call_id
-            cleaned["arguments"] = _normalize_call_args(item.get("arguments", ""))
-            sanitized.append(cleaned)
+            norm_args = _normalize_call_args(item.get("arguments", ""))
+            if item.get("call_id") == call_id and item.get("arguments") == norm_args:
+                sanitized.append(item)
+            else:
+                changed = True
+                cleaned = dict(item)
+                cleaned["call_id"] = call_id
+                cleaned["arguments"] = norm_args
+                sanitized.append(cleaned)
             emitted_calls.add(call_id)
             if call_id not in answered_calls:
+                changed = True
                 emitted_outputs.add(call_id)
                 sanitized.append(
                     {
@@ -282,6 +289,7 @@ def sanitize_tool_pairs(items: list) -> list:
                 emitted_outputs.add(call_id)
                 sanitized.append(item)
             else:
+                changed = True
                 cid = call_id if isinstance(call_id, str) and call_id else "unknown"
                 output_text = json_string(item.get("output", ""))
                 sanitized.append(
@@ -297,7 +305,12 @@ def sanitize_tool_pairs(items: list) -> list:
                 )
         else:
             sanitized.append(item)
-    return sanitized
+    return (sanitized, True) if changed else (items, False)
+
+
+def sanitize_tool_pairs(items: list) -> list:
+    """Pastikan pasangan function_call dan function_call_output selalu valid."""
+    return sanitize_tool_pairs_checked(items)[0]
 
 
 def derive_prompt_cache_key(
@@ -330,7 +343,7 @@ def translate_chat_request(body: dict) -> dict:
         instructions, items = _message_to_items(message)
         instruction_parts.extend(instructions)
         input_items.extend(items)
-    input_items = sanitize_tool_pairs(input_items)
+    input_items, _ = sanitize_tool_pairs_checked(input_items)
 
     responses_body: dict = {
         "model": body.get("model") or DEFAULT_MODEL,

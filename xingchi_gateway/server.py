@@ -34,6 +34,7 @@ HEALTH_PAYLOAD = {
 class GatewayServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64
 
     def __init__(self, server_address, config: GatewayConfig):
         self.gateway_config = config
@@ -43,6 +44,8 @@ class GatewayServer(ThreadingHTTPServer):
 
 class GatewayHandler(HandlerIO, ProxyMixin, BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+    timeout = 60.0
     server: GatewayServer
 
     def handle_one_request(self):
@@ -158,11 +161,10 @@ class GatewayHandler(HandlerIO, ProxyMixin, BaseHTTPRequestHandler):
         route = self.parse_group_route()
         if route and route[1] == "/v1/models":
             slug, _ = route
-            group = self.server.keystore.get_group(slug)
-            if not group:
+            protocol, candidates = self.server.keystore.resolve_group_for_request(slug)
+            if protocol is None:
                 self.send_not_found()
                 return
-            candidates = self.server.keystore.select_candidates(slug)
             if not candidates:
                 self.send_no_group_key()
                 return
@@ -187,14 +189,13 @@ class GatewayHandler(HandlerIO, ProxyMixin, BaseHTTPRequestHandler):
         route = self.parse_group_route()
         if route:
             slug, endpoint = route
-            group = self.server.keystore.get_group(slug)
-            if not group:
+            protocol, candidates = self.server.keystore.resolve_group_for_request(slug)
+            if protocol is None:
                 self.send_not_found()
                 return
-            if group.get("protocol") != "responses":
+            if protocol != "responses":
                 self.send_protocol_not_implemented()
                 return
-            candidates = self.server.keystore.select_candidates(slug)
             if not candidates:
                 self.send_no_group_key()
                 return

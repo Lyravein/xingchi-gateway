@@ -16,9 +16,10 @@ from . import compaction
 from .config import DEFAULT_MODEL
 from .handler_io import RequestBodyTooLarge, close_quietly, sanitize_json_body
 from .stream_proxy import StreamMixin
-from .trace import RequestTrace, TraceMixin, _tokens
+from .trace import RequestTrace, TraceMixin, _cached_tokens, _tokens
 from .translate import (
-    sanitize_tool_pairs,
+    derive_prompt_cache_key,
+    sanitize_tool_pairs_checked,
     strip_instructions,
     translate_chat_request,
     translate_responses_to_chat,
@@ -201,12 +202,14 @@ class ProxyMixin(TraceMixin, StreamMixin):
         raw_fallback: bytes | None,
         candidates: list[dict],
         trace: RequestTrace,
+        *,
+        already_sanitized: bool = False,
     ):
         """Sanitasi tool pair, kompakasi proaktif agent, plus 1x retry 400 batas sesi."""
         sanitized_changed = False
-        if isinstance(payload_obj.get("input"), list):
-            cleaned_input = sanitize_tool_pairs(payload_obj["input"])
-            if cleaned_input != payload_obj["input"]:
+        if not already_sanitized and isinstance(payload_obj.get("input"), list):
+            cleaned_input, changed = sanitize_tool_pairs_checked(payload_obj["input"])
+            if changed:
                 payload_obj = dict(payload_obj)
                 payload_obj["input"] = cleaned_input
                 sanitized_changed = True
@@ -247,7 +250,19 @@ class ProxyMixin(TraceMixin, StreamMixin):
         else:
             compacted, folded = payload_obj, 0
 
-        if not self.config.prompt_cache_key_enabled and "prompt_cache_key" in compacted:
+        if self.config.prompt_cache_key_enabled:
+            existing_ck = compacted.get("prompt_cache_key")
+            if not isinstance(existing_ck, str) or not existing_ck.strip():
+                model_val = compacted.get("model")
+                inst_val = compacted.get("instructions")
+                compacted = dict(compacted)
+                compacted["prompt_cache_key"] = derive_prompt_cache_key(
+                    model_val if isinstance(model_val, str) else "",
+                    inst_val if isinstance(inst_val, str) else "",
+                    payload_obj.get("input"),
+                )
+                sanitized_changed = True
+        elif "prompt_cache_key" in compacted:
             compacted = dict(compacted)
             compacted.pop("prompt_cache_key", None)
             sanitized_changed = True
@@ -375,9 +390,11 @@ class ProxyMixin(TraceMixin, StreamMixin):
         except (json.JSONDecodeError, UnicodeDecodeError):
             upstream_json = None
         if isinstance(upstream_json, dict):
+            usage_obj = upstream_json.get("usage")
             trace.prompt_tokens, trace.completion_tokens = _tokens(
-                upstream_json.get("usage"), "input_tokens", "output_tokens"
+                usage_obj, "input_tokens", "output_tokens"
             )
+            trace.cached_tokens = _cached_tokens(usage_obj)
 
         value, truncated = self.dump_body(trace, body)
         self.dump_response(trace, body=value, truncated=truncated)
@@ -422,7 +439,7 @@ class ProxyMixin(TraceMixin, StreamMixin):
 
         responses_body = translate_chat_request(body)
         response, _, _, failure = self._open_compacted(
-            responses_body, None, resolved, trace
+            responses_body, None, resolved, trace, already_sanitized=True
         )
         if response is None:
             if failure is not None:
@@ -458,9 +475,11 @@ class ProxyMixin(TraceMixin, StreamMixin):
         chat_payload = translate_responses_to_chat(
             upstream_json, body.get("model") or DEFAULT_MODEL
         )
+        chat_usage = chat_payload.get("usage")
         trace.prompt_tokens, trace.completion_tokens = _tokens(
-            chat_payload.get("usage"), "prompt_tokens", "completion_tokens"
+            chat_usage, "prompt_tokens", "completion_tokens"
         )
+        trace.cached_tokens = _cached_tokens(chat_usage)
         value, truncated = self.dump_body(trace, upstream_json_bytes)
         self.dump_response(trace, body=value, truncated=truncated)
-        self.send_json(200, strip_instructions(chat_payload))
+        self.send_json(200, chat_payload)

@@ -7,6 +7,8 @@ dilaporkan ke stderr.
 
 from __future__ import annotations
 
+import copy
+import heapq
 import json
 import os
 import sys
@@ -14,6 +16,8 @@ import threading
 from datetime import date, datetime, timedelta, timezone
 
 _LOCK = threading.Lock()
+_CACHE_LOCK = threading.Lock()
+_SUMMARY_CACHE: dict[tuple, dict] = {}
 MAX_BYTES = 5_000_000
 RECENT_LIMIT = 20
 _ZERO = {
@@ -22,11 +26,22 @@ _ZERO = {
     "compacted": 0,
     "prompt_tokens": 0,
     "completion_tokens": 0,
+    "cached_tokens": 0,
 }
+
 
 def _path(config) -> str:
     value = getattr(config, "stats_file", "")
     return value if isinstance(value, str) else ""
+
+
+def _file_sig(path: str):
+    try:
+        st = os.stat(path)
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
 
 def _rotate(path: str) -> None:
     try:
@@ -35,6 +50,7 @@ def _rotate(path: str) -> None:
     except OSError:
         return
     os.replace(path, path + ".1")
+
 
 def record(config, entry: dict) -> None:
     path = _path(config)
@@ -55,27 +71,30 @@ def record(config, entry: dict) -> None:
     except Exception as exc:
         sys.stderr.write(f"stats: {exc}\n")
 
-def _entries(path: str) -> list[dict]:
+
+def _parse_entries(path: str):
     if not path:
-        return []
-    entries = []
+        return
     for candidate in (path + ".1", path):
         try:
             with open(candidate, "r", encoding="utf-8") as handle:
-                lines = handle.readlines()
+                for line in handle:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        value = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(value, dict):
+                        yield value
         except (FileNotFoundError, OSError, UnicodeDecodeError):
             continue
-        for line in lines:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                value = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(value, dict):
-                entries.append(value)
-    return entries
+
+
+def _entries(path: str) -> list[dict]:
+    return list(_parse_entries(path))
+
 
 def _entry_date(entry: dict) -> date | None:
     stamp = entry.get("ts")
@@ -86,8 +105,10 @@ def _entry_date(entry: dict) -> date | None:
     except ValueError:
         return None
 
+
 def _int(value) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
 
 def _add(bucket: dict, entry: dict) -> None:
     group = entry.get("group")
@@ -104,17 +125,34 @@ def _add(bucket: dict, entry: dict) -> None:
             row["compacted"] += 1
         row["prompt_tokens"] += _int(entry.get("prompt_tokens"))
         row["completion_tokens"] += _int(entry.get("completion_tokens"))
+        row["cached_tokens"] += _int(entry.get("cached_tokens"))
+
 
 def summarize(config, now: datetime | None = None) -> dict:
+    path = _path(config)
     current = now or datetime.now(timezone.utc)
     today = current.date()
+    if path:
+        cache_key = (
+            path,
+            _file_sig(path + ".1"),
+            _file_sig(path),
+            today.isoformat(),
+        )
+        with _CACHE_LOCK:
+            cached = _SUMMARY_CACHE.get(cache_key)
+            if cached is not None:
+                return copy.deepcopy(cached)
+    else:
+        cache_key = None
+
     week_start = today - timedelta(days=6)
     buckets = {
         "today": {"groups": {}, "models": {}},
         "last_7_days": {"groups": {}, "models": {}},
     }
-    recent = []
-    for entry in _entries(_path(config)):
+    numbered_recent: list[tuple[str, int, dict]] = []
+    for idx, entry in enumerate(_parse_entries(path)):
         day = _entry_date(entry)
         if day is None or day > today:
             continue
@@ -122,11 +160,21 @@ def summarize(config, now: datetime | None = None) -> dict:
             _add(buckets["today"], entry)
         if day >= week_start:
             _add(buckets["last_7_days"], entry)
-        recent.append(entry)
-    recent.sort(key=lambda item: item.get("ts") or "", reverse=True)
-    return {
-        "enabled": bool(_path(config)),
+        ts = entry.get("ts")
+        numbered_recent.append((ts if isinstance(ts, str) else "", -idx, entry))
+
+    top_recent = heapq.nlargest(
+        RECENT_LIMIT, numbered_recent, key=lambda item: (item[0], item[1])
+    )
+    summary = {
+        "enabled": bool(path),
         "today": buckets["today"],
         "last_7_days": buckets["last_7_days"],
-        "recent": recent[:RECENT_LIMIT],
+        "recent": [item[2] for item in top_recent],
     }
+    if cache_key is not None:
+        with _CACHE_LOCK:
+            if len(_SUMMARY_CACHE) >= 8:
+                _SUMMARY_CACHE.clear()
+            _SUMMARY_CACHE[cache_key] = copy.deepcopy(summary)
+    return summary

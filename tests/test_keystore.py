@@ -80,3 +80,20 @@ class KeystoreTests(GatewayTestCase):
 
         store.mark_key_healthy(first["id"])
         self.assertEqual(store.cooldown_remaining(first["id"]), 0)
+
+    def test_69_resolve_group_for_request_single_pass(self):
+        store = KeyStore(os.path.join(self.keys_dir.name, "resolve.json"))
+        self.assertEqual(store.resolve_group_for_request("missing"), (None, []))
+        store.add_group("gpt", "GPT", "responses")
+        k1 = store.add_key("gpt", "sec-1", "k1")
+        k2 = store.add_key("gpt", "sec-2", "k2")
+
+        proto1, cands1 = store.resolve_group_for_request("gpt")
+        self.assertEqual(proto1, "responses")
+        self.assertEqual([c["id"] for c in cands1], [k1["id"], k2["id"]])
+        cands1[0]["secret"] = "mutated"
+
+        proto2, cands2 = store.resolve_group_for_request("gpt")
+        self.assertEqual(proto2, "responses")
+        self.assertEqual([c["id"] for c in cands2], [k2["id"], k1["id"]])
+        self.assertEqual(cands2[1]["secret"], "sec-1")

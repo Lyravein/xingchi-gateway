@@ -579,3 +579,64 @@ class CompactionTests(GatewayTestCase):
         self.assertIn("Pruned earlier tool output", pruned_items[2]["output"])
         self.assertIn("Pruned earlier tool output", pruned_items[4]["output"])
         self.assertEqual(pruned_items[6]["output"], "C" * 1500)
+
+    def test_72_incremental_chunked_folding_preserves_earlier_blocks(self):
+        items = _build_responses_items(220)
+        c95, folded95 = compact_input_items(items[:95], max_items=90, mode="fold")
+        c125, folded125 = compact_input_items(items[:125], max_items=90, mode="fold")
+        self.assertGreater(folded95, 0)
+        self.assertGreater(folded125, folded95)
+        self.assertEqual(c125[0], c95[0])
+        self.assertLessEqual(len(c125), 90)
+        self.assertEqual(c125[-1], items[124])
+        self.assertIn("Item ke-30", c125[1]["content"][0]["text"])
+
+        # Sesi 220 item tetap di bawah max_items dan budget total folded chars
+        c220, _ = compact_input_items(
+            items, max_items=90, mode="fold", compact_max_chars=12000
+        )
+        self.assertLessEqual(len(c220), 90)
+        self.assertEqual(c220[-1], items[219])
+        summary_chars = sum(
+            len(it["content"][0]["text"])
+            for it in c220
+            if isinstance(it, dict)
+            and it.get("role") == "user"
+            and isinstance(it.get("content"), list)
+            and it["content"]
+            and "Earlier conversation history" in it["content"][0].get("text", "")
+        )
+        self.assertLessEqual(summary_chars, 12000)
+
+    def test_73_fold_mode_never_empties_tail_when_clean_cut_hits_end(self):
+        items = [
+            {"role": "user", "content": [{"type": "input_text", "text": "Awal"}]},
+            {"type": "function_call", "call_id": "call_span", "name": "ls", "arguments": "{}"},
+            *[
+                {"type": "function_call_output", "call_id": "call_span", "output": f"out {i}"}
+                for i in range(10)
+            ],
+        ]
+        compacted, folded = compact_input_items(items, max_items=8, mode="fold")
+        self.assertGreater(folded, 0)
+        self.assertGreater(len(compacted), 1)
+        self.assertLessEqual(len(compacted), 8)
+        self.assertEqual(compacted[-1]["output"], "out 9")
+
+    def test_74_char_budget_protects_first_entry_and_trims_reasoning_first(self):
+        goal = "TUJUAN_UTAMA_" + ("x" * 1000)
+        items = [
+            {"role": "user", "content": [{"type": "input_text", "text": goal}]},
+            {
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "REASONING_LAMA_" + ("r" * 1200)}],
+            },
+            *_build_responses_items(10),
+        ]
+        compacted, _ = compact_input_items(
+            items, max_items=8, mode="fold", compact_max_chars=1800
+        )
+        transcript = compacted[0]["content"][0]["text"]
+        self.assertLessEqual(len(transcript), 1800)
+        self.assertIn(goal, transcript)
+        self.assertNotIn("r" * 800, transcript)

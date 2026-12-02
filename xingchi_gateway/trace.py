@@ -17,9 +17,21 @@ def _tokens(usage, prompt_key: str, completion_key: str):
     prompt = usage.get(prompt_key)
     completion = usage.get(completion_key)
     return (
-        prompt if isinstance(prompt, int) else None,
-        completion if isinstance(completion, int) else None,
+        prompt if isinstance(prompt, int) and not isinstance(prompt, bool) else None,
+        completion if isinstance(completion, int) and not isinstance(completion, bool) else None,
     )
+
+
+def _cached_tokens(usage) -> int | None:
+    if not isinstance(usage, dict):
+        return None
+    for detail_key in ("input_tokens_details", "prompt_tokens_details"):
+        details = usage.get(detail_key)
+        if isinstance(details, dict):
+            cached = details.get("cached_tokens")
+            if isinstance(cached, int) and not isinstance(cached, bool):
+                return cached
+    return None
 
 
 class RequestTrace:
@@ -40,6 +52,7 @@ class RequestTrace:
         self.stream = False
         self.prompt_tokens = None
         self.completion_tokens = None
+        self.cached_tokens = None
         self.compacted = 0
 
 
@@ -76,6 +89,7 @@ class TraceMixin:
                 "duration_ms": int(duration * 1000),
                 "prompt_tokens": trace.prompt_tokens,
                 "completion_tokens": trace.completion_tokens,
+                "cached_tokens": trace.cached_tokens,
                 "compacted": trace.compacted,
                 "key_label": trace.context["key_label"],
             },
@@ -164,3 +178,4 @@ class TraceMixin:
             trace.prompt_tokens, trace.completion_tokens = _tokens(
                 usage, "input_tokens", "output_tokens"
             )
+            trace.cached_tokens = _cached_tokens(usage)

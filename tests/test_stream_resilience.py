@@ -282,3 +282,86 @@ class StreamResilienceTests(GatewayTestCase):
             up.shutdown()
             up.server_close()
             up_thread.join(timeout=2)
+
+    def test_67_stream_passthrough_fast_path_and_usage(self):
+        import json
+        from unittest.mock import patch
+        from xingchi_gateway import stream_proxy
+
+        self.upstream.fixture["responses_content_type"] = "text/event-stream"
+        self.upstream.fixture["responses_events"] = [
+            {
+                "type": "response.created",
+                "data": {
+                    "type": "response.created",
+                    "response": {"id": "resp_p1", "instructions": "SECRET_PROMPT"},
+                },
+            },
+            {
+                "type": "response.output_text.delta",
+                "data": {"type": "response.output_text.delta", "delta": "Halo"},
+            },
+            {
+                "type": "response.completed",
+                "data": {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_p1",
+                        "status": "completed",
+                        "usage": {"input_tokens": 11, "output_tokens": 4, "total_tokens": 15},
+                    },
+                },
+            },
+        ]
+        orig_strip = stream_proxy.strip_instructions
+        strip_calls = []
+
+        def spy_strip(val):
+            strip_calls.append(val)
+            return orig_strip(val)
+
+        with patch("xingchi_gateway.stream_proxy.strip_instructions", side_effect=spy_strip):
+            status, _, body = self.request(
+                "POST",
+                "/v1/responses",
+                {"model": "gpt-6.1-sol", "input": "Hi", "stream": True},
+            )
+        self.assertEqual(status, 200)
+        text = body.decode("utf-8")
+        self.assertNotIn("SECRET_PROMPT", text)
+        self.assertIn("Halo", text)
+        # Hanya event yang memang memuat "instructions" yang di-strip
+        self.assertEqual(len(strip_calls), 1)
+
+    def test_68_stream_chat_state_many_deltas_and_reconcile(self):
+        import json, time
+
+        state = ChatStreamState("gpt-6.1-sol")
+        state.translate_event(
+            "response.output_item.added",
+            {
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"id": "fc_1", "call_id": "c1", "type": "function_call", "name": "w", "arguments": ""},
+            },
+        )
+        t0 = time.monotonic()
+        prefix = '{"data":"'
+        state.translate_event(
+            "response.function_call_arguments.delta",
+            {"type": "response.function_call_arguments.delta", "output_index": 0, "delta": prefix},
+        )
+        for _ in range(10000):
+            state.translate_event(
+                "response.function_call_arguments.delta",
+                {"type": "response.function_call_arguments.delta", "output_index": 0, "delta": "ab"},
+            )
+        full_args = prefix + ("ab" * 10000) + '"}'
+        tail = state.translate_event(
+            "response.function_call_arguments.done",
+            {"type": "response.function_call_arguments.done", "output_index": 0, "arguments": full_args},
+        )
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(len(tail), 1)
+        self.assertEqual(tail[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"], '"}')

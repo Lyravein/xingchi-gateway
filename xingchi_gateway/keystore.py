@@ -79,14 +79,16 @@ class KeyStore:
             return {"groups": []}
         return value
 
-    def reload_if_changed(self) -> dict:
-        with self._lock:
-            signature = self._file_signature()
-            if signature == self._signature:
-                return copy.deepcopy(self._data)
+    def _refresh_locked(self) -> dict:
+        signature = self._file_signature()
+        if signature != self._signature:
             self._data = self._read_disk()
             self._signature = signature
-            return copy.deepcopy(self._data)
+        return self._data
+
+    def reload_if_changed(self) -> dict:
+        with self._lock:
+            return copy.deepcopy(self._refresh_locked())
 
     def load(self) -> dict:
         return self.reload_if_changed()
@@ -127,7 +129,7 @@ class KeyStore:
 
     def list_groups(self) -> list[dict]:
         with self._lock:
-            data = self.load()
+            data = self._refresh_locked()
             result = []
             for group in data["groups"]:
                 if not isinstance(group, dict):
@@ -149,12 +151,17 @@ class KeyStore:
                 })
             return result
 
-    def get_group(self, slug: str) -> dict | None:
-        data = self.load()
+    def _find_group_locked(self, slug: str) -> dict | None:
+        data = self._refresh_locked()
         for group in data["groups"]:
             if isinstance(group, dict) and group.get("slug") == slug:
-                return copy.deepcopy(group)
+                return group
         return None
+
+    def get_group(self, slug: str) -> dict | None:
+        with self._lock:
+            group = self._find_group_locked(slug)
+            return copy.deepcopy(group) if group is not None else None
 
     def add_group(self, slug: str, name: str, protocol: str) -> dict:
         error = validate_slug(slug)
@@ -282,42 +289,54 @@ class KeyStore:
                 return 0
             return math.ceil(remaining)
 
+    def _select_candidates_locked(self, slug: str, group: dict) -> list[dict]:
+        keys = group.get("keys")
+        if not isinstance(keys, list) or not keys:
+            return []
+        usable = [
+            key
+            for key in keys
+            if isinstance(key, dict)
+            and isinstance(key.get("secret"), str)
+            and key.get("secret")
+        ]
+        if not usable:
+            return []
+        start = self._round_robin.get(slug, 0) % len(usable)
+        self._round_robin[slug] = start + 1
+        rotated = usable[start:] + usable[:start]
+
+        now = time.monotonic()
+        healthy = []
+        cooling = []
+        for key in rotated:
+            key_id = key.get("id", "")
+            until = self._cooldowns.get(key_id) if isinstance(key_id, str) else None
+            if until is not None and until > now:
+                cooling.append((until, key))
+            else:
+                if until is not None and isinstance(key_id, str):
+                    self._cooldowns.pop(key_id, None)
+                healthy.append(key)
+        cooling.sort(key=lambda pair: pair[0])
+        ordered = healthy + [pair[1] for pair in cooling]
+        return [dict(key) for key in ordered]
+
+    def resolve_group_for_request(self, slug: str) -> tuple[str | None, list[dict]]:
+        with self._lock:
+            group = self._find_group_locked(slug)
+            if group is None:
+                return None, []
+            protocol = group.get("protocol", "responses")
+            proto_str = protocol if isinstance(protocol, str) else ""
+            return proto_str, self._select_candidates_locked(slug, group)
+
     def select_candidates(self, slug: str) -> list[dict]:
         with self._lock:
-            group = self.get_group(slug)
+            group = self._find_group_locked(slug)
             if not group:
                 return []
-            keys = group.get("keys")
-            if not isinstance(keys, list) or not keys:
-                return []
-            usable = [
-                key
-                for key in keys
-                if isinstance(key, dict)
-                and isinstance(key.get("secret"), str)
-                and key.get("secret")
-            ]
-            if not usable:
-                return []
-            start = self._round_robin.get(slug, 0) % len(usable)
-            self._round_robin[slug] = start + 1
-            rotated = usable[start:] + usable[:start]
-
-            now = time.monotonic()
-            healthy = []
-            cooling = []
-            for key in rotated:
-                key_id = key.get("id", "")
-                until = self._cooldowns.get(key_id) if isinstance(key_id, str) else None
-                if until is not None and until > now:
-                    cooling.append((until, key))
-                else:
-                    if until is not None and isinstance(key_id, str):
-                        self._cooldowns.pop(key_id, None)
-                    healthy.append(key)
-            cooling.sort(key=lambda pair: pair[0])
-            ordered = healthy + [pair[1] for pair in cooling]
-            return [copy.deepcopy(key) for key in ordered]
+            return self._select_candidates_locked(slug, group)
 
     def select_key(self, slug: str) -> dict | None:
         candidates = self.select_candidates(slug)

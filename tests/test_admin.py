@@ -197,3 +197,8 @@ class AdminTests(GatewayTestCase):
         self.assertIn("refreshBtn", page)
         self.assertIn("resetCooldown", page)
         self.assertIn("7 hari terakhir", page)
+
+    def test_78_admin_page_displays_cache_column(self):
+        page = ADMIN_HTML_PATH.read_text(encoding="utf-8")
+        self.assertIn("cached_tokens", page)
+        self.assertIn("Cache", page)

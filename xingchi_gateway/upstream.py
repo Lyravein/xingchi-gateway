@@ -68,6 +68,27 @@ def upstream_url(config: GatewayConfig, path: str) -> str:
     return f"{config.base_url}{path}"
 
 
+def _enable_tcp_nodelay(sock) -> None:
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
+class _PooledHTTPConnection(http.client.HTTPConnection):
+    def connect(self) -> None:
+        super().connect()
+        _enable_tcp_nodelay(self.sock)
+
+
+class _PooledHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        super().connect()
+        _enable_tcp_nodelay(self.sock)
+
+
 class _PooledResponse:
     """Wrapper respons http.client agar close() mengembalikan koneksi ke pool."""
 
@@ -90,16 +111,20 @@ class _PooledResponse:
         if self._closed:
             return
         self._closed = True
+        was_drained = False
+        will_close = True
+        try:
+            was_drained = self._resp.isclosed()
+            will_close = getattr(self._resp, "will_close", True)
+        except Exception:
+            was_drained = False
         try:
             self._resp.close()
         except Exception:
             pass
-        try:
-            if self._resp.isclosed() and not getattr(self._resp, "will_close", True):
-                self._pool.release(self._key, self._conn)
-                return
-        except Exception:
-            pass
+        if was_drained and not will_close:
+            self._pool.release(self._key, self._conn)
+            return
         try:
             self._conn.close()
         except Exception:
@@ -109,7 +134,7 @@ class _PooledResponse:
 class _UpstreamPool:
     """Pool koneksi HTTP/HTTPS thread-safe berbasis Python stdlib."""
 
-    def __init__(self, max_idle: int = 4, idle_ttl: float = 30.0):
+    def __init__(self, max_idle: int = 16, idle_ttl: float = 60.0):
         self.max_idle = max_idle
         self.idle_ttl = idle_ttl
         self._lock = threading.Lock()
@@ -117,10 +142,10 @@ class _UpstreamPool:
 
     def _new_conn(self, scheme: str, host: str, port: int, timeout: float):
         if scheme == "https":
-            return http.client.HTTPSConnection(
+            return _PooledHTTPSConnection(
                 host, port=port, timeout=timeout, context=_SSL_CONTEXT
             )
-        return http.client.HTTPConnection(host, port=port, timeout=timeout)
+        return _PooledHTTPConnection(host, port=port, timeout=timeout)
 
     def acquire(
         self, scheme: str, host: str, port: int, timeout: float
@@ -167,13 +192,46 @@ class _UpstreamPool:
 _POOL = _UpstreamPool()
 
 
-def _uses_proxy(scheme: str, host: str) -> bool:
-    if host.lower() in ("127.0.0.1", "localhost", "::1"):
-        return False
+import functools
+import os
+
+_PROXY_ENV_KEYS = (
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+)
+
+
+@functools.lru_cache(maxsize=32)
+def _cached_uses_proxy(scheme: str, host: str, env_snapshot: tuple[str, ...]) -> bool:
     proxies = urllib.request.getproxies()
     if scheme not in proxies:
         return False
     return not urllib.request.proxy_bypass(host)
+
+
+@functools.lru_cache(maxsize=32)
+def _split_url(url: str) -> tuple[str, str, int, str]:
+    parts = urllib.parse.urlsplit(url)
+    scheme = (parts.scheme or "https").lower()
+    host = parts.hostname or ""
+    port = parts.port or (443 if scheme == "https" else 80)
+    target = parts.path or "/"
+    if parts.query:
+        target = f"{target}?{parts.query}"
+    return scheme, host, port, target
+
+
+def _uses_proxy(scheme: str, host: str) -> bool:
+    if host.lower() in ("127.0.0.1", "localhost", "::1"):
+        return False
+    env_snapshot = tuple(os.environ.get(key, "") for key in _PROXY_ENV_KEYS)
+    return _cached_uses_proxy(scheme, host, env_snapshot)
 
 
 def open_upstream(
@@ -184,10 +242,7 @@ def open_upstream(
     api_key: str | None = None,
 ):
     url = upstream_url(config, path)
-    parts = urllib.parse.urlsplit(url)
-    scheme = (parts.scheme or "https").lower()
-    host = parts.hostname or ""
-    port = parts.port or (443 if scheme == "https" else 80)
+    scheme, host, port, target = _split_url(url)
     headers = upstream_headers(config, api_key)
 
     if _uses_proxy(scheme, host) or scheme not in ("http", "https"):
@@ -195,10 +250,6 @@ def open_upstream(
             url, data=body, headers=headers, method=method
         )
         return urllib.request.urlopen(request, timeout=config.upstream_timeout)
-
-    target = parts.path or "/"
-    if parts.query:
-        target = f"{target}?{parts.query}"
     req_headers = dict(headers)
     req_headers["Connection"] = "keep-alive"
     key = (scheme, host, port)
