@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# Salin folder project, bukan hanya gateway.py plus paket xingchi_gateway.
+# Deploy the full repository directory (gateway.py plus the xingchi_gateway package).
 WorkingDirectory=/opt/xingchi-gateway
 EnvironmentFile=/opt/xingchi-gateway/.env
 ExecStart=/usr/bin/python3 /opt/xingchi-gateway/gateway.py

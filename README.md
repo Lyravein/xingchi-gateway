@@ -10,7 +10,8 @@ A zero-dependency Python stdlib local gateway for `api.xingchiapi.com`. Because 
 - **Tool-calling hardening**: Sanitizes orphan `function_call_output` / dangling `function_call` pairs, recovers streaming tool arguments from `.done` events, and preserves `finish_reason: "tool_calls"` on early stream termination.
 - **Multi-key groups & failover**: Round-robin key pools per route slug (`/slug/v1/...`) with automatic failover and cooldown on `429`/`401` (`403` passed through as-is), managed live via `/admin` without restarting.
 - **Upstream connection pooling**: Thread-safe stdlib HTTP/HTTPS keep-alive pool with automatic stale-socket retry (falls back to `urllib` when an HTTP/HTTPS proxy is configured).
-- **Observability**: Per-request JSONL usage stats (`stats.jsonl` with 5 MB rotation), `/admin` Usage dashboard, stderr diagnostic logs (`COMPACT`, `FAILOVER`, `STREAM_INCOMPLETE`), and opt-in `0600` debug body dumps.
+- **Streaming resilience**: Emits an initial readiness chunk on `response.created`/`in_progress`, sends periodic `: keepalive` SSE comments during long reasoning pauses, recovers text/tool arguments from `.done` and `response.completed`, retries once on instant `502`/`503`/`504` drops and pre-content `response.failed` errors, and avoids faking `finish_reason: "stop"` on truncated streams.
+- **Observability**: Per-request JSONL usage stats (`stats.jsonl` with 5 MB rotation and `cached_tokens` tracking), `/admin` Usage dashboard, stderr diagnostic logs (`COMPACT`, `PRUNE`, `RETRY`, `FAILOVER`, `STREAM_RETRY`, `STREAM_FINISH`, `STREAM_INCOMPLETE`), and opt-in `0600` debug body dumps.
 
 ## Quick Start
 
@@ -135,7 +136,7 @@ Updating an existing git-cloned deployment:
 git -C /opt/xingchi-gateway pull --ff-only && systemctl --user restart xingchi-gateway.service
 ```
 
-Key runtime events are logged to `stderr` (`journalctl`): `COMPACT proactive|reactive ...`, `FAILOVER ...`, and `STREAM_INCOMPLETE ... reason=...`.
+Key runtime events are logged to `stderr` (`journalctl`): `COMPACT proactive|reactive ...`, `PRUNE ...`, `RETRY ...`, `FAILOVER ...`, `STREAM_RETRY ...`, `STREAM_FINISH ...`, and `STREAM_INCOMPLETE ... reason=...`.
 
 ## Debug Dump & Usage Statistics
 
@@ -146,7 +147,7 @@ Key runtime events are logged to `stderr` (`journalctl`): `COMPACT proactive|rea
 
 Architecture overview and module boundaries are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-Run the full stdlib test suite (78 tests):
+Run the full stdlib test suite (79 tests):
 
 ```bash
 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost python3 -m unittest discover -s tests -t . -v

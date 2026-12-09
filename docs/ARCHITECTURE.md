@@ -1,37 +1,33 @@
-# Arsitektur xingchi-gateway
+# xingchi-gateway Architecture
 
-Gateway lokal berbahasa Python stdlib yang menerjemahkan klien Chat Completions
-ke `POST /v1/responses` milik upstream xingchi, plus passthrough Responses.
+A zero-dependency Python stdlib local gateway that translates OpenAI Chat Completions clients to upstream Xingchi `POST /v1/responses`, alongside `/v1/responses` passthrough.
 
-## Peta modul
+## Module Map
 
-| Modul | Tugas | Batas |
+| Module | Responsibility | Boundary |
 | --- | --- | --- |
-| `gateway.py` | Entry point: impor `run` lalu jalankan server. | Tidak berisi logika protokol/konfigurasi. |
-| `xingchi_gateway/config.py` | Dataclass `GatewayConfig`, pemuatan `.env`, default env, serta validasi port/timeout, kompakasi input, budget transcript (`compact_max_chars`), batas body, cooldown key, dan env `keys_file`/`admin_token`/`debug_*`/`stats_file`. | Tidak membuka jaringan, tidak menjalankan server. |
-| `xingchi_gateway/translate.py` | Fungsi murni terjemahan Chat -> Responses, Responses -> Chat, `tool_choice` objek, `input_image`, `reasoning_effort`, `response_format`, `sanitize_tool_pairs_checked`/`sanitize_tool_pairs`, `derive_prompt_cache_key`, usage, finish_reason, tools, dan re-export `stream_translate`. | Tanpa I/O, tanpa env, tanpa soket. |
-| `xingchi_gateway/stream_translate.py` | `ChatStreamState` dan chunk akhir stream (`stream_closed_chunk`/`stream_done_chunk`), termasuk recovery `.done`, resolusi `output_index`, dan `finish_reason="tool_calls"`. | Tanpa I/O, tanpa env, tanpa soket. |
-| `xingchi_gateway/compaction.py` | Fungsi murni Smart Folding inkremental (`fold`/`drop`/`off`) dan tool output pruning untuk request agent (`tools`/`function_call`), budget karakter transcript (`compact_max_chars`), penjaga pasangan tool call, serta deteksi `session_turn_limit_exceeded`. | Tanpa I/O, tanpa env, tanpa soket. |
-| `xingchi_gateway/upstream.py` | Satu-satunya modul jaringan upstream: pool koneksi keep-alive stdlib (`TCP_NODELAY`, hanya release jika respons habis terbaca, fallback proxy ke `urlopen`), header `Authorization`/UA, pembacaan SSE, dan konversi kegagalan menjadi `UpstreamFailure`. | Tidak menulis respons ke client. |
-| `xingchi_gateway/keystore.py` | Penyimpanan JSON atomik 0600, hot reload, lock thread-safe, `resolve_group_for_request` satu-pass, round-robin key per grup, tracking cooldown failover, dan data tampilan masked. | Tidak membuka jaringan. |
-| `xingchi_gateway/admin.py` | API grup/key, reset cooldown key, dan `GET /admin/api/stats` dengan auth Bearer admin, validasi upstream, deteksi protokol, serta render data masked; memuat `admin.html` sekali saat impor. | Tidak menulis secret ke log. |
-| `xingchi_gateway/admin.html` | Aset satu halaman admin (HTML/CSS/JS inline) yang dibaca `admin.py` dari disk, termasuk bagian Usage (hari ini + 7 hari + model + refresh) dan tombol reset cooldown key; wajib ikut tersalin saat deploy. | Tanpa aset eksternal/framework; hanya bicara ke `/admin/api/*`. |
-| `xingchi_gateway/handler_io.py` | Mixin `HandlerIO`: tulis body/JSON/SSE ke client, kirim error standar (`Connection: close`), baca request body (termasuk `Transfer-Encoding: chunked` dan batas ukuran `413`), serta `close_quietly`/`sanitize_json_body`. | Tidak memilih rute, tidak memanggil upstream, tidak memeriksa auth. |
-| `xingchi_gateway/proxy.py` | Mixin `ProxyMixin` (gabungan `TraceMixin` + `StreamMixin`): proxy models/responses/chat, kompakasi proaktif + retry 400, failover multi-key grup, dan konversi kegagalan upstream ke respons. | Tidak memilih rute atau memeriksa auth gateway. |
-| `xingchi_gateway/trace.py` | `RequestTrace` dan `TraceMixin`: konteks rute, kait dump debug per fase, dan pencatatan statistik usage per request. | Tidak menyentuh soket client maupun jaringan upstream. |
-| `xingchi_gateway/stream_proxy.py` | `StreamMixin`: mengalirkan passthrough SSE Responses dan menerjemahkan event SSE Responses menjadi chunk Chat Completions. | Tidak memilih rute atau memeriksa auth gateway. |
-| `xingchi_gateway/debugdump.py` | Dump JSON 0600 per request (`inbound`/`upstream`/`response`) saat `GATEWAY_DEBUG_DUMP` nyala, plus clamp teks dan akumulator SSE. | Tidak menyentuh jaringan, tidak mencatat secret, kegagalan hanya ke stderr. |
-| `xingchi_gateway/stats.py` | Satu baris JSONL per request model selesai (rotasi 5 MB, stream `.1` + aktif, cache signature + `heapq.nlargest`) dan agregat `today`/`last_7_days`/`recent` (termasuk `cached_tokens`) untuk admin. | Tidak menyentuh jaringan, tidak mencatat secret, kegagalan hanya ke stderr. |
-| `xingchi_gateway/server.py` | `ThreadingHTTPServer`, `GatewayHandler` (gabungan `HandlerIO` + `ProxyMixin` + `BaseHTTPRequestHandler`), auth gateway (kecuali `/healthz`), routing, logging, dan re-export helper. | Delegasi I/O ke `handler_io`, jaringan ke `upstream`, key grup ke `keystore`, dan GUI/API ke `admin`. |
-| `tests/` | `helpers.py` (upstream palsu + base test case) dan file tes per area: `test_translate_proxy.py`, `test_tool_calling.py`, `test_upstream_pool.py`, `test_keystore.py`, `test_group_routing.py`, `test_admin.py`, `test_debugdump.py`, `test_stats.py`, `test_compaction.py`. | Hanya untuk repo; tidak ikut dideploy. |
+| `gateway.py` | Thin entrypoint: imports `run` and starts the server. | No protocol or configuration logic. |
+| `xingchi_gateway/config.py` | `GatewayConfig` dataclass, `.env` loader, defaults, and validation for port/timeout, SSE keepalive, input compaction, transcript budget (`compact_max_chars`), tool pruning (`prune_*`), `prompt_cache_key`, max request body, key cooldown, and `keys_file`/`admin_token`/`debug_*`/`stats_file`. | No network calls; does not start the server. |
+| `xingchi_gateway/translate.py` | Pure translation functions for Chat -> Responses and Responses -> Chat: object `tool_choice`, `input_image`, `reasoning_effort`, `response_format`, `sanitize_tool_pairs_checked`/`sanitize_tool_pairs`, `derive_prompt_cache_key`, usage (including `cached_tokens`), `finish_reason`, tools, and `stream_translate` re-exports. | No I/O, no env reads, no sockets. |
+| `xingchi_gateway/stream_translate.py` | `ChatStreamState` and terminal chunk builders (`stream_closed_chunk`/`stream_done_chunk`), including initial readiness chunk, `.done`/completed recovery for text and tool arguments, `output_index` resolution, `response.failed` error extraction, `has_visible_output()`, and `reset_for_retry()`. | No I/O, no env reads, no sockets. |
+| `xingchi_gateway/compaction.py` | Pure incremental Smart Folding (`fold`/`drop`/`off`) and observation-masking tool output pruning (`prune_old_tool_outputs`) for agent requests (`tools`/`function_call`), transcript character budget (`compact_max_chars`), tool-pair preservation, and `session_turn_limit_exceeded` detection. | No I/O, no env reads, no sockets. |
+| `xingchi_gateway/upstream.py` | Single upstream network module: thread-safe stdlib HTTP/HTTPS keep-alive pool (`TCP_NODELAY`, releases connections only when fully drained, falls back to `urllib` when a proxy is set), `Authorization`/User-Agent headers, SSE line reader raising typed `UpstreamStreamError`, and error conversion into `UpstreamFailure`. | Does not write responses to clients. |
+| `xingchi_gateway/keystore.py` | Atomic `0600` JSON key store, hot reload, thread-safe lock, single-pass `resolve_group_for_request`, per-group round-robin key rotation, failover cooldown tracking, and masked display views. | No network calls. |
+| `xingchi_gateway/admin.py` | Group/key management API, key cooldown reset, and `GET /admin/api/stats` gated by admin Bearer auth, with upstream key validation, protocol detection, and masked responses; loads `admin.html` once at import time. | Never writes secrets to logs. |
+| `xingchi_gateway/admin.html` | Single-page admin UI asset (inline HTML/CSS/JS) loaded by `admin.py` from disk, including Usage tables (today, 7-day by group/model, cache %, refresh) and key cooldown reset controls; must be deployed with the package. | No external assets or frameworks; talks only to `/admin/api/*`. |
+| `xingchi_gateway/handler_io.py` | `HandlerIO` mixin: writes body/JSON/SSE to clients, sends standard error responses (`Connection: close`), reads inbound bodies (including `Transfer-Encoding: chunked` and `413` size limits), plus `close_quietly` and `sanitize_json_body`. | No routing, no upstream calls, no auth checks. |
+| `xingchi_gateway/proxy.py` | `ProxyMixin` (combines `TraceMixin` + `StreamMixin`): proxies models/responses/chat, runs proactive compaction + pruning + 1x reactive `400` retry, 1x fast retry on instant `502`/`503`/`504` drops, multi-key group failover, and upstream failure mapping. | No top-level routing or gateway auth checks. |
+| `xingchi_gateway/trace.py` | `RequestTrace` and `TraceMixin`: route context, per-phase debug dump hooks, and per-request usage stats recording. | Does not touch client sockets or upstream network. |
+| `xingchi_gateway/stream_proxy.py` | `StreamMixin`: streams Responses SSE passthrough and translates Responses SSE into Chat Completions chunks, with periodic `: keepalive` comments, honest EOF/error termination, and 1x transparent in-stream retry on pre-content `response.failed`. | No top-level routing or gateway auth checks. |
+| `xingchi_gateway/debugdump.py` | Per-request `0600` JSON dumps (`inbound`/`upstream`/`response`) when `GATEWAY_DEBUG_DUMP` is enabled, with body clamping and SSE accumulation. | No network calls, never logs secrets, errors go to stderr only. |
+| `xingchi_gateway/stats.py` | Appends one JSONL record per completed model request (5 MB rotation, streams `.1` + active file, cached signature + `heapq.nlargest`) and aggregates `today`/`last_7_days`/`recent` (including `compacted` and `cached_tokens`) for `/admin`. | No network calls, never logs secrets, errors go to stderr only. |
+| `xingchi_gateway/server.py` | `ThreadingHTTPServer`, `GatewayHandler` (`HandlerIO` + `ProxyMixin` + `BaseHTTPRequestHandler`), gateway auth (exempting `/healthz`), routing, request logging, and helper re-exports. | Delegates I/O to `handler_io`, network to `upstream`, group keys to `keystore`, and admin UI/API to `admin`. |
+| `tests/` | `helpers.py` (fake upstream + base test case) and focused test suites: `test_translate_proxy.py`, `test_tool_calling.py`, `test_stream_resilience.py`, `test_upstream_pool.py`, `test_keystore.py`, `test_group_routing.py`, `test_admin.py`, `test_debugdump.py`, `test_stats.py`, `test_compaction.py`. | Repository only; not required at runtime. |
 
-## Alur
+## Request Flow
 
-1. Client memanggil gateway di `127.0.0.1:8789`.
-2. `server.GatewayHandler` memvalidasi auth gateway lalu memilih endpoint.
-3. Untuk `/v1/chat/completions`, `translate.translate_chat_request` mengubah body
-   ke format Responses; `proxy.ProxyMixin` mengirim via `upstream.request_upstream`.
-4. Respons upstream diterjemahkan kembali oleh `translate` (non-stream) atau
-   dipetakan per event SSE oleh `ChatStreamState` (stream).
-5. `instructions` dari upstream selalu dibuang (`strip_instructions`) agar prompt
-   injeksi akun tidak bocor ke client.
+1. A client sends a request to the gateway at `127.0.0.1:8789`.
+2. `server.GatewayHandler` validates gateway authentication and dispatches to the target endpoint.
+3. For `/v1/chat/completions`, `translate.translate_chat_request` converts the request body to Responses format (including a deterministic `prompt_cache_key`); `proxy.ProxyMixin` applies compaction/pruning if needed and sends the request via `upstream.request_upstream`.
+4. Upstream responses are translated back by `translate` (non-streaming) or mapped per SSE event by `ChatStreamState` in `stream_proxy` (streaming, with keepalive and 1x pre-content retry on transient `response.failed`).
+5. Upstream `instructions` fields are always stripped (`strip_instructions`) so injected account system prompts never leak to clients.
