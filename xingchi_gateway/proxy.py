@@ -274,6 +274,7 @@ class ProxyMixin(TraceMixin, StreamMixin):
         else:
             upstream_body = raw_fallback
 
+        self._last_upstream_body = upstream_body
         trace.started = time.monotonic()
         response, status, content_type, failure = self.open_with_failover(
             "POST", "/v1/responses", upstream_body, candidates, trace=trace
@@ -311,6 +312,7 @@ class ProxyMixin(TraceMixin, StreamMixin):
                 retry_body = json.dumps(
                     retried, ensure_ascii=False, separators=(",", ":")
                 ).encode("utf-8")
+                self._last_upstream_body = retry_body
                 response, status, content_type, failure = self.open_with_failover(
                     "POST", "/v1/responses", retry_body, candidates, trace=trace
                 )
@@ -452,7 +454,17 @@ class ProxyMixin(TraceMixin, StreamMixin):
 
         if responses_body.get("stream") is True:
             trace.stream = True
-            self.stream_chat_response(response, body, trace)
+            retry_body = getattr(self, "_last_upstream_body", None)
+            reopen = (
+                (
+                    lambda: self.open_with_failover(
+                        "POST", "/v1/responses", retry_body, resolved, trace=trace
+                    )
+                )
+                if retry_body is not None
+                else None
+            )
+            self.stream_chat_response(response, body, trace, reopen_upstream=reopen)
             return
 
         try:

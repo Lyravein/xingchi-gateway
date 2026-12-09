@@ -365,3 +365,149 @@ class StreamResilienceTests(GatewayTestCase):
         self.assertLess(elapsed, 1.0)
         self.assertEqual(len(tail), 1)
         self.assertEqual(tail[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"], '"}')
+
+    def test_73_in_stream_retry_on_pre_content_response_failed(self):
+        from unittest.mock import patch
+
+        class _InStreamRetryHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            attempts = 0
+            scenario = "recover_after_ws"
+
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                type(self).attempts += 1
+                n = type(self).attempts
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                if type(self).scenario == "recover_after_ws":
+                    if n == 1:
+                        self.wfile.write(
+                            b'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_a1","created_at":1,"model":"gpt-6.1-sol"}}\n\n'
+                        )
+                        self.wfile.write(
+                            b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"\\n"}\n\n'
+                        )
+                        self.wfile.write(
+                            'event: response.failed\ndata: {"type":"response.failed","response":{"id":"resp_a1","status":"failed","error":{"code":"upstream_error","message":"站点出错了，请稍后重试"}}}\n\n'.encode(
+                                "utf-8"
+                            )
+                        )
+                    else:
+                        self.wfile.write(
+                            b'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_a2","created_at":2,"model":"gpt-6.1-sol"}}\n\n'
+                        )
+                        self.wfile.write(
+                            b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Pulih otomatis"}\n\n'
+                        )
+                        self.wfile.write(
+                            b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_a2","status":"completed","usage":{"input_tokens":10,"output_tokens":3,"total_tokens":13}}}\n\n'
+                        )
+                elif type(self).scenario == "after_visible_text":
+                    self.wfile.write(
+                        b'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_v1","created_at":1,"model":"gpt-6.1-sol"}}\n\n'
+                    )
+                    self.wfile.write(
+                        b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Sudah mulai"}\n\n'
+                    )
+                    self.wfile.write(
+                        b'event: response.failed\ndata: {"type":"response.failed","response":{"id":"resp_v1","status":"failed","error":{"code":"upstream_error","message":"Mid-stream crash"}}}\n\n'
+                    )
+                elif type(self).scenario == "always_fail":
+                    self.wfile.write(
+                        b'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_f","created_at":1,"model":"gpt-6.1-sol"}}\n\n'
+                    )
+                    self.wfile.write(
+                        b'event: response.failed\ndata: {"type":"response.failed","response":{"id":"resp_f","status":"failed","error":{"code":"upstream_error","message":"Still failing"}}}\n\n'
+                    )
+                self.wfile.flush()
+
+        up = ThreadingHTTPServer(("127.0.0.1", 0), _InStreamRetryHandler)
+        up.daemon_threads = True
+        up_thread = threading.Thread(target=up.serve_forever, daemon=True)
+        up_thread.start()
+        gw, gw_thread = self.start_server(
+            base_url=f"http://127.0.0.1:{up.server_address[1]}",
+            sse_keepalive_seconds=0.0,
+        )
+        try:
+            with patch("xingchi_gateway.stream_proxy.time.sleep", return_value=None):
+                # 1) Gagal setelah whitespace -> retry 1x -> sukses tanpa duplikasi role
+                _InStreamRetryHandler.attempts = 0
+                _InStreamRetryHandler.scenario = "recover_after_ws"
+                st, body = self.request_port(
+                    gw.server_address[1],
+                    "POST",
+                    "/v1/chat/completions",
+                    {
+                        "model": "gpt-6.1-sol",
+                        "messages": [{"role": "user", "content": "Tes"}],
+                        "stream": True,
+                    },
+                    authorization=GATEWAY_KEY,
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(_InStreamRetryHandler.attempts, 2)
+                chunks, done = self.parse_sse(body)
+                self.assertTrue(done)
+                self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
+                role_chunks = [c for c in chunks if "role" in c["choices"][0]["delta"]]
+                self.assertEqual(len(role_chunks), 1)
+                text = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks)
+                self.assertIn("Pulih otomatis", text)
+
+                # 2) Sudah ada teks nyata -> tidak retry, error langsung diteruskan
+                _InStreamRetryHandler.attempts = 0
+                _InStreamRetryHandler.scenario = "after_visible_text"
+                st, body = self.request_port(
+                    gw.server_address[1],
+                    "POST",
+                    "/v1/chat/completions",
+                    {
+                        "model": "gpt-6.1-sol",
+                        "messages": [{"role": "user", "content": "Tes"}],
+                        "stream": True,
+                    },
+                    authorization=GATEWAY_KEY,
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(_InStreamRetryHandler.attempts, 1)
+                chunks, done = self.parse_sse(body)
+                self.assertTrue(done)
+                self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "error")
+                self.assertEqual(chunks[-1]["error"]["message"], "Mid-stream crash")
+
+                # 3) Gagal terus -> berhenti maksimal 2 attempt (1x retry)
+                _InStreamRetryHandler.attempts = 0
+                _InStreamRetryHandler.scenario = "always_fail"
+                st, body = self.request_port(
+                    gw.server_address[1],
+                    "POST",
+                    "/v1/chat/completions",
+                    {
+                        "model": "gpt-6.1-sol",
+                        "messages": [{"role": "user", "content": "Tes"}],
+                        "stream": True,
+                    },
+                    authorization=GATEWAY_KEY,
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(_InStreamRetryHandler.attempts, 2)
+                chunks, done = self.parse_sse(body)
+                self.assertTrue(done)
+                self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "error")
+                self.assertEqual(chunks[-1]["error"]["message"], "Still failing")
+        finally:
+            self.stop_admin_server(gw, gw_thread)
+            up.shutdown()
+            up.server_close()
+            up_thread.join(timeout=2)

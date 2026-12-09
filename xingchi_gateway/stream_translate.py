@@ -84,6 +84,7 @@ class ChatStreamState:
         self.first_chunk = True
         self.function_called = False
         self.text_chars = 0
+        self.non_ws_text_chars = 0
         self.refusal_chars = 0
         self.tool_index_by_item: dict[str, int] = {}
         self.tool_index_by_output: dict[int, int] = {}
@@ -101,6 +102,40 @@ class ChatStreamState:
 
     def has_useful_output(self) -> bool:
         return self.function_called or self.text_chars > 0 or self.refusal_chars > 0
+
+    def has_visible_output(self) -> bool:
+        return (
+            self.function_called
+            or self.non_ws_text_chars > 0
+            or self.refusal_chars > 0
+        )
+
+    def reset_for_retry(self) -> None:
+        """Reset state untuk in-stream retry tanpa mengulang chunk role awal."""
+        self.upstream_id = ""
+        self.created = 0
+        self.usage = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        }
+        self.function_called = False
+        self.text_chars = 0
+        self.non_ws_text_chars = 0
+        self.refusal_chars = 0
+        self.tool_index_by_item.clear()
+        self.tool_index_by_output.clear()
+        self._tool_args_chunks.clear()
+        self._tool_args_lens.clear()
+        self._text_chunks.clear()
+        self._text_lens.clear()
+        self._refusal_chunks.clear()
+        self._refusal_lens.clear()
+        self._unkeyed_text_chunks.clear()
+        self._unkeyed_text_len = 0
+        self._unkeyed_refusal_chunks.clear()
+        self._unkeyed_refusal_len = 0
+        self.next_tool_index = 0
 
     def update_metadata(self, data: dict) -> None:
         nested = data.get("response")
@@ -231,6 +266,7 @@ class ChatStreamState:
                 self._unkeyed_refusal_len += tlen
         else:
             self.text_chars += tlen
+            self.non_ws_text_chars += sum(1 for ch in text if not ch.isspace())
             if key is not None:
                 self._text_chunks.setdefault(key, []).append(text)
                 self._text_lens[key] = self._text_lens.get(key, 0) + tlen

@@ -20,6 +20,25 @@ from .translate import (
 )
 from .upstream import UpstreamStreamError, read_stream_response
 
+_PERMANENT_STREAM_ERRORS = (
+    "invalid_request",
+    "invalid_api_key",
+    "authentication",
+    "unauthorized",
+    "permission",
+    "forbidden",
+    "content_filter",
+    "context_length_exceeded",
+    "insufficient_quota",
+    "model_not_found",
+    "bad_request",
+)
+
+
+def _is_retryable_stream_failure(err_code: object, err_msg: str) -> bool:
+    haystack = f"{err_code or ''} {err_msg or ''}".lower()
+    return not any(token in haystack for token in _PERMANENT_STREAM_ERRORS)
+
 
 class _SseKeepalive:
     """Mengirim komentar SSE ': keepalive' secara periodik saat upstream diam."""
@@ -155,7 +174,12 @@ class StreamMixin:
             self._log_event(f"STREAM_INCOMPLETE {route} reason=upstream_eof")
 
     def stream_chat_response(
-        self, response, chat_request: dict, trace: RequestTrace | None = None
+        self,
+        response,
+        chat_request: dict,
+        trace: RequestTrace | None = None,
+        reopen_upstream=None,
+        retry_delay: float = 1.0,
     ) -> None:
         state = ChatStreamState(chat_request.get("model") or DEFAULT_MODEL)
         self.start_sse()
@@ -165,89 +189,125 @@ class StreamMixin:
         disconnected = False
         stream_error: UpstreamStreamError | None = None
         route = trace.context["route"] if trace is not None else self.request_path()
+        current_response = response
 
         try:
-            try:
-                for event_name, data in read_stream_response(response):
-                    if not data:
-                        continue
-                    if trace is not None:
-                        self.accumulate_sse(trace, data)
-                    if data == "[DONE]":
-                        saw_done = True
-                        if not sent_completed:
-                            self._log_event(
-                                f"STREAM_INCOMPLETE {route} reason=done_without_completed "
-                                f"text_chars={state.text_chars} tools={state.next_tool_index}"
-                            )
-                            if not state.has_useful_output():
-                                break
-                            for extra in state.finalize_empty_tool_args():
-                                if not keepalive.write_json(extra):
+            for stream_attempt in range(2):
+                retried_in_stream = False
+                stream_error = None
+                try:
+                    for event_name, data in read_stream_response(current_response):
+                        if not data:
+                            continue
+                        if trace is not None:
+                            self.accumulate_sse(trace, data)
+                        if data == "[DONE]":
+                            saw_done = True
+                            if not sent_completed:
+                                self._log_event(
+                                    f"STREAM_INCOMPLETE {route} reason=done_without_completed "
+                                    f"text_chars={state.text_chars} tools={state.next_tool_index}"
+                                )
+                                if not state.has_useful_output():
+                                    break
+                                for extra in state.finalize_empty_tool_args():
+                                    if not keepalive.write_json(extra):
+                                        disconnected = True
+                                        break
+                                if disconnected:
+                                    break
+                                if not keepalive.write_json(stream_done_chunk(state)):
                                     disconnected = True
                                     break
-                            if disconnected:
-                                break
-                            if not keepalive.write_json(stream_done_chunk(state)):
+                                sent_completed = True
+                            if not keepalive.write_done():
+                                disconnected = True
+                            break
+
+                        try:
+                            event = json.loads(data)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(event, dict):
+                            continue
+
+                        chunks = state.translate_event(event_name, event)
+                        event_type = event_name or event.get("type")
+                        if (
+                            event_type == "response.failed"
+                            and stream_attempt == 0
+                            and reopen_upstream is not None
+                            and not state.has_visible_output()
+                        ):
+                            err_obj = (
+                                chunks[-1].get("error")
+                                if chunks and isinstance(chunks[-1].get("error"), dict)
+                                else {}
+                            )
+                            err_msg = err_obj.get("message", "")
+                            err_code = err_obj.get("code")
+                            if _is_retryable_stream_failure(err_code, err_msg):
+                                self._log_event(
+                                    f"STREAM_RETRY {route} reason=response.failed "
+                                    f"text_chars={state.text_chars} error={err_msg!r}"
+                                )
+                                close_quietly(current_response)
+                                current_response = None
+                                if retry_delay > 0:
+                                    time.sleep(retry_delay)
+                                new_resp, _, _, _ = reopen_upstream()
+                                if new_resp is not None:
+                                    current_response = new_resp
+                                    state.reset_for_retry()
+                                    retried_in_stream = True
+                                    break
+
+                        for chunk in chunks:
+                            if not keepalive.write_json(chunk):
                                 disconnected = True
                                 break
-                            sent_completed = True
-                        if not keepalive.write_done():
-                            disconnected = True
-                        break
-
-                    try:
-                        event = json.loads(data)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(event, dict):
-                        continue
-
-                    chunks = state.translate_event(event_name, event)
-                    for chunk in chunks:
-                        if not keepalive.write_json(chunk):
-                            disconnected = True
+                        if disconnected:
                             break
-                    if disconnected:
-                        break
-                    event_type = event_name or event.get("type")
-                    if event_type in (
-                        "response.completed",
-                        "response.incomplete",
-                        "response.failed",
-                    ):
-                        finish_reason = (
-                            chunks[-1]["choices"][0]["finish_reason"]
-                            if chunks
-                            else "unknown"
-                        )
-                        err_msg = (
-                            chunks[-1].get("error", {}).get("message", "")
-                            if chunks and isinstance(chunks[-1].get("error"), dict)
-                            else ""
-                        )
-                        if (
-                            event_type != "response.completed"
-                            or finish_reason in ("length", "error", "content_filter")
-                            or not state.has_useful_output()
+                        if event_type in (
+                            "response.completed",
+                            "response.incomplete",
+                            "response.failed",
                         ):
-                            detail_suffix = f" error={err_msg!r}" if err_msg else ""
-                            self._log_event(
-                                f"STREAM_FINISH {route} event={event_type} "
-                                f"finish={finish_reason} text_chars={state.text_chars} "
-                                f"tools={state.next_tool_index}{detail_suffix}"
+                            finish_reason = (
+                                chunks[-1]["choices"][0]["finish_reason"]
+                                if chunks
+                                else "unknown"
                             )
-                        sent_completed = True
-                        if trace is not None and event_type != "response.failed":
-                            self.capture_stream_usage(trace, event)
-                        if not keepalive.write_done():
-                            disconnected = True
-                        break
-            except UpstreamStreamError as exc:
-                stream_error = exc
+                            err_msg = (
+                                chunks[-1].get("error", {}).get("message", "")
+                                if chunks and isinstance(chunks[-1].get("error"), dict)
+                                else ""
+                            )
+                            if (
+                                event_type != "response.completed"
+                                or finish_reason in ("length", "error", "content_filter")
+                                or not state.has_useful_output()
+                            ):
+                                detail_suffix = f" error={err_msg!r}" if err_msg else ""
+                                self._log_event(
+                                    f"STREAM_FINISH {route} event={event_type} "
+                                    f"finish={finish_reason} text_chars={state.text_chars} "
+                                    f"tools={state.next_tool_index}{detail_suffix}"
+                                )
+                            sent_completed = True
+                            if trace is not None and event_type != "response.failed":
+                                self.capture_stream_usage(trace, event)
+                            if not keepalive.write_done():
+                                disconnected = True
+                            break
+                except UpstreamStreamError as exc:
+                    stream_error = exc
+                if not retried_in_stream:
+                    break
         finally:
             keepalive.stop()
-            close_quietly(response)
+            if current_response is not None:
+                close_quietly(current_response)
             if trace is not None:
                 self.dump_response(trace, stream=True)
 
