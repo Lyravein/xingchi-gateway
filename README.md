@@ -72,7 +72,7 @@ All settings are read from environment variables (or `.env` in the working direc
 | --- | --- | --- |
 | `XINGCHI_API_KEY` | `""` | Upstream API key for `/v1/...` routes (optional if `GATEWAY_ADMIN_TOKEN` is set or `keys.json` exists) |
 | `XINGCHI_BASE_URL` | `https://api.xingchiapi.com` | Upstream base URL |
-| `XINGCHI_USER_AGENT` | `codex_cli_rs/0.77.0` | User-Agent sent to upstream |
+| `XINGCHI_USER_AGENT` | `codex_cli_rs/0.177.3` | User-Agent sent to upstream |
 | `GATEWAY_HOST` | `127.0.0.1` | Bind host |
 | `GATEWAY_PORT` | `8789` | Bind port (`1` to `65535`) |
 | `GATEWAY_UPSTREAM_TIMEOUT` | `300` | Upstream request timeout in seconds |

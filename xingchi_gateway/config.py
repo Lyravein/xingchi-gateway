@@ -10,7 +10,7 @@ import os
 from dataclasses import dataclass
 
 DEFAULT_BASE_URL = "https://api.xingchiapi.com"
-DEFAULT_USER_AGENT = "codex_cli_rs/0.77.0"
+DEFAULT_USER_AGENT = "codex_cli_rs/0.177.3"
 DEFAULT_MODEL = "gpt-6.1-sol"
 DEFAULT_DEBUG_MAX_BODY = 262144
 DEFAULT_MAX_INPUT_ITEMS = 90
