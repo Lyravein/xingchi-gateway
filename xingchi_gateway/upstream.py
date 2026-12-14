@@ -1,7 +1,7 @@
-"""Satu-satunya modul yang menyentuh jaringan upstream.
+"""Single module responsible for upstream network I/O.
 
-Membangun request berheader dan menerjemahkan kegagalan HTTP/jaringan menjadi
-UpstreamFailure terstruktur. Tidak menulis ke client dan tidak memetakan protokol.
+Builds upstream HTTP/HTTPS requests over a keep-alive pool and converts
+HTTP/network failures into structured UpstreamFailure exceptions.
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ class UpstreamFailure(Exception):
 
 
 class UpstreamStreamError(Exception):
-    """Kegagalan jaringan/timeout saat membaca body SSE upstream."""
+    """Network or timeout failure while reading an upstream SSE stream."""
 
     def __init__(self, reason: str, detail: str = ""):
         super().__init__(detail or reason)
@@ -97,7 +97,7 @@ class _PooledHTTPSConnection(http.client.HTTPSConnection):
 
 
 class _PooledResponse:
-    """Wrapper respons http.client agar close() mengembalikan koneksi ke pool."""
+    """Wrapper around http.client responses that returns drained connections to the pool."""
 
     def __init__(self, conn, resp, pool: "_UpstreamPool", key: tuple):
         self._conn = conn
@@ -345,7 +345,7 @@ def request_upstream(
     api_key: str | None = None,
     session_id: str | None = None,
 ):
-    """Buka respons upstream; HTTPError/putus jaringan jadi UpstreamFailure."""
+    """Open an upstream response, converting HTTP/network errors into UpstreamFailure."""
     try:
         response = open_upstream(
             config, method, path, body, api_key, session_id=session_id
@@ -384,7 +384,7 @@ def _classify_stream_error(exc: Exception) -> UpstreamStreamError:
 
 
 def read_stream_response(response):
-    """Iterasi (event_name, data) dari respons SSE upstream."""
+    """Yield (event_name, data) pairs from an upstream SSE response."""
     event_name = ""
     data_lines: list[bytes] = []
 

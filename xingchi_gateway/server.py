@@ -1,7 +1,7 @@
-"""Server HTTP gateway: konstruksi server, auth, routing, dan logging.
+"""Gateway HTTP server: construction, authentication, routing, and logging.
 
-Menyatukan mixin I/O dan proxy ke GatewayHandler serta memilih rute endpoint.
-Tidak menulis body/SSE dan tidak memanggil upstream secara langsung.
+Combines I/O and proxy mixins into GatewayHandler and dispatches endpoints.
+Does not write SSE frames or contact upstream directly.
 """
 
 from __future__ import annotations

@@ -1,7 +1,7 @@
-"""Rute GUI dan API administrasi tanpa dependency eksternal.
+"""Zero-dependency admin UI and API routes.
 
-Memuat halaman dari admin.html, membaca/mengubah keystore, dan memanggil
-upstream hanya untuk validasi key. Tidak menulis secret ke log.
+Serves admin.html, reads and mutates the key store, and contacts upstream only
+for key validation and protocol detection. Never logs secrets.
 """
 
 from __future__ import annotations

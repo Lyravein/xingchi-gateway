@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xingchi-gateway"
+version = "1.0.0"
+description = "Zero-dependency Python stdlib OpenAI Chat Completions to Responses API gateway for api.xingchiapi.com"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Lyravein/xingchi-gateway"
+Repository = "https://github.com/Lyravein/xingchi-gateway"
+
+[project.scripts]
+xingchi-gateway = "xingchi_gateway.server:run"
+
+[tool.setuptools.packages.find]
+include = ["xingchi_gateway*"]
+
+[tool.setuptools.package-data]
+xingchi_gateway = ["admin.html"]

@@ -1,23 +1,12 @@
-"""State dan helper murni pemetaan event SSE Responses -> chunk Chat.
+"""Pure state and helpers for mapping Responses SSE events -> Chat chunks.
 
-Dipisahkan dari translate.py agar ukuran modul tetap ramping dan tidak ada
-circular import. Tidak melakukan I/O, tidak membaca env, tanpa soket.
+Separated from translate.py to keep module sizes compact and avoid circular
+imports. Performs no I/O, reads no env vars, and opens no sockets.
 """
 
 from __future__ import annotations
 
-import json
-
-
-def json_string(value) -> str:
-    if isinstance(value, str):
-        return value
-    if value is None:
-        return ""
-    try:
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    except (TypeError, ValueError):
-        return str(value)
+from .stream_tools import _StreamToolsMixin, json_string
 
 
 def chat_usage_from_responses(usage) -> dict:
@@ -69,8 +58,8 @@ _READINESS_EVENTS = frozenset(
 )
 
 
-class ChatStreamState:
-    """State murni untuk memetakan event SSE Responses menjadi chunk Chat."""
+class ChatStreamState(_StreamToolsMixin):
+    """Pure state machine mapping Responses SSE events into Chat chunks."""
 
     def __init__(self, fallback_model: str):
         self.upstream_id = ""
@@ -111,7 +100,7 @@ class ChatStreamState:
         )
 
     def reset_for_retry(self) -> None:
-        """Reset state untuk in-stream retry tanpa mengulang chunk role awal."""
+        """Reset stream state for an in-stream retry without repeating the role chunk."""
         self.upstream_id = ""
         self.created = 0
         self.usage = {
@@ -377,180 +366,6 @@ class ChatStreamState:
                 )
         return chunks
 
-    def _find_registered_tool(self, item: dict, output_index) -> int | None:
-        item_id = item.get("id")
-        if isinstance(item_id, str) and item_id in self.tool_index_by_item:
-            return self.tool_index_by_item[item_id]
-        call_id = item.get("call_id")
-        if isinstance(call_id, str) and call_id in self.tool_index_by_item:
-            return self.tool_index_by_item[call_id]
-        if (
-            isinstance(output_index, int)
-            and not isinstance(output_index, bool)
-            and output_index in self.tool_index_by_output
-        ):
-            return self.tool_index_by_output[output_index]
-        return None
-
-    def _announce_tool(self, item: dict, output_index=None) -> tuple[int, list[dict]]:
-        existing = self._find_registered_tool(item, output_index)
-        if existing is not None:
-            return existing, []
-
-        self.function_called = True
-        tool_index = self.next_tool_index
-        self.next_tool_index += 1
-
-        raw_call_id = item.get("call_id") or item.get("id")
-        call_id = (
-            raw_call_id
-            if isinstance(raw_call_id, str) and raw_call_id
-            else f"call_{tool_index}"
-        )
-        item_id = item.get("id")
-        if isinstance(item_id, str) and item_id:
-            self.tool_index_by_item[item_id] = tool_index
-        self.tool_index_by_item[call_id] = tool_index
-        if isinstance(output_index, int) and not isinstance(output_index, bool):
-            self.tool_index_by_output[output_index] = tool_index
-
-        raw_args = item.get("arguments")
-        if isinstance(raw_args, str):
-            initial_args = raw_args
-        elif raw_args is not None:
-            initial_args = json_string(raw_args)
-        else:
-            initial_args = ""
-        self._tool_args_chunks[tool_index] = [initial_args] if initial_args else []
-        self._tool_args_lens[tool_index] = len(initial_args)
-
-        name = item.get("name")
-        delta = self._delta()
-        delta["tool_calls"] = [
-            {
-                "index": tool_index,
-                "id": call_id,
-                "type": "function",
-                "function": {
-                    "name": name if isinstance(name, str) else "",
-                    "arguments": initial_args,
-                },
-            }
-        ]
-        return tool_index, [self.build_chunk(delta)]
-
-    def _resolve_tool_index(self, event: dict) -> int | None:
-        item_id = event.get("item_id")
-        if isinstance(item_id, str) and item_id in self.tool_index_by_item:
-            return self.tool_index_by_item[item_id]
-        call_id = event.get("call_id")
-        if isinstance(call_id, str) and call_id in self.tool_index_by_item:
-            return self.tool_index_by_item[call_id]
-        output_index = event.get("output_index")
-        if (
-            isinstance(output_index, int)
-            and not isinstance(output_index, bool)
-            and output_index in self.tool_index_by_output
-        ):
-            return self.tool_index_by_output[output_index]
-        if self.next_tool_index > 0:
-            return self.next_tool_index - 1
-        return None
-
-    def _emit_args_delta(self, tool_index: int, text: str) -> list[dict]:
-        if not text:
-            return []
-        self._tool_args_chunks.setdefault(tool_index, []).append(text)
-        self._tool_args_lens[tool_index] = self._tool_args_lens.get(tool_index, 0) + len(text)
-        delta = self._delta()
-        delta["tool_calls"] = [
-            {
-                "index": tool_index,
-                "function": {"arguments": text},
-            }
-        ]
-        return [self.build_chunk(delta)]
-
-    def _reconcile_done_args(
-        self, tool_index: int, raw_args: object, ensure_non_empty: bool = False
-    ) -> list[dict]:
-        if isinstance(raw_args, str):
-            done_str = raw_args
-        elif raw_args is not None:
-            done_str = json_string(raw_args)
-        else:
-            done_str = ""
-
-        emitted_len = self._tool_args_lens.get(tool_index, 0)
-        if emitted_len == 0:
-            text = done_str if done_str else ("{}" if ensure_non_empty else "")
-            return self._emit_args_delta(tool_index, text)
-        if not done_str or len(done_str) <= emitted_len:
-            return []
-        chunks = self._tool_args_chunks.get(tool_index, [])
-        emitted = "".join(chunks)
-        chunks[:] = [emitted]
-        if done_str.startswith(emitted):
-            return self._emit_args_delta(tool_index, done_str[emitted_len:])
-        return []
-
-    def finalize_empty_tool_args(self) -> list[dict]:
-        chunks: list[dict] = []
-        for idx in range(self.next_tool_index):
-            if self._tool_args_lens.get(idx, 0) == 0:
-                chunks.extend(self._emit_args_delta(idx, "{}"))
-        return chunks
-
-    def _output_item_added(self, event: dict) -> list[dict]:
-        item = event.get("item")
-        if not isinstance(item, dict):
-            return []
-        item_type = item.get("type")
-        if item_type == "function_call":
-            _, chunks = self._announce_tool(item, event.get("output_index"))
-            return chunks
-        if item_type in ("reasoning", "message"):
-            return self._ensure_started()
-        return []
-
-    def _output_item_done(self, event: dict) -> list[dict]:
-        item = event.get("item")
-        if not isinstance(item, dict):
-            return []
-        item_type = item.get("type")
-        if item_type == "message":
-            out_idx = event.get("output_index")
-            return self._reconcile_message_item(
-                item,
-                out_idx if isinstance(out_idx, int) and not isinstance(out_idx, bool) else None,
-            )
-        if item_type != "function_call":
-            return []
-        tool_index, chunks = self._announce_tool(item, event.get("output_index"))
-        chunks.extend(
-            self._reconcile_done_args(
-                tool_index, item.get("arguments"), ensure_non_empty=True
-            )
-        )
-        return chunks
-
-    def _arguments_delta(self, event: dict) -> list[dict]:
-        arguments = event.get("delta")
-        if not isinstance(arguments, str):
-            return []
-        tool_index = self._resolve_tool_index(event)
-        if tool_index is None:
-            return []
-        return self._emit_args_delta(tool_index, arguments)
-
-    def _arguments_done(self, event: dict) -> list[dict]:
-        tool_index = self._resolve_tool_index(event)
-        if tool_index is None:
-            return []
-        return self._reconcile_done_args(
-            tool_index, event.get("arguments"), ensure_non_empty=True
-        )
-
     def _reconcile_completed_output(self, event: dict) -> list[dict]:
         nested = event.get("response")
         if not isinstance(nested, dict):
@@ -578,7 +393,7 @@ class ChatStreamState:
         return chunks
 
     def translate_event(self, event_name: str, event: dict) -> list[dict]:
-        """Petakan satu event SSE; kembalikan chunk Chat (bisa kosong)."""
+        """Map one SSE event and return zero or more Chat completion chunks."""
         event_type = event_name or event.get("type", "")
         self.update_metadata(event)
         if event_type in _READINESS_EVENTS:
@@ -611,7 +426,7 @@ class ChatStreamState:
 
 
 def stream_closed_chunk(state: ChatStreamState) -> dict:
-    """Chunk akhir saat upstream menutup stream tanpa response.completed."""
+    """Final chunk when upstream closes the stream without response.completed."""
     delta: dict = {}
     if state.first_chunk:
         delta["role"] = "assistant"
@@ -622,8 +437,18 @@ def stream_closed_chunk(state: ChatStreamState) -> dict:
 
 
 def stream_done_chunk(state: ChatStreamState) -> dict:
-    """Chunk akhir saat upstream mengirim [DONE] tanpa response.completed."""
+    """Final chunk when upstream sends [DONE] without response.completed."""
     finish = "tool_calls" if state.function_called else "stop"
     chunk = state.build_chunk({}, finish)
     chunk["usage"] = state.usage
     return chunk
+
+
+__all__ = [
+    "ChatStreamState",
+    "chat_usage_from_responses",
+    "json_string",
+    "response_created_value",
+    "stream_closed_chunk",
+    "stream_done_chunk",
+]

@@ -1,7 +1,7 @@
-"""Mixin I/O respons untuk GatewayHandler.
+"""Client I/O mixin for GatewayHandler.
 
-Menulis body/JSON/SSE ke client dan membaca request body.
-Tidak memilih rute, tidak memanggil upstream, tidak menangani auth.
+Writes raw/JSON/SSE responses to clients and reads inbound request bodies.
+Does not route requests, call upstream, or enforce gateway auth.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ _DEFAULT_MAX_BODY = 16 * 1024 * 1024
 
 
 class RequestBodyTooLarge(Exception):
-    """Dilempar ketika ukuran request body melebihi batas yang dikonfigurasi."""
+    """Raised when an inbound request body exceeds the configured limit."""
 
 
 def close_quietly(response) -> None:
@@ -28,7 +28,7 @@ def close_quietly(response) -> None:
 
 
 def sanitize_json_body(body: bytes, content_type: str) -> bytes:
-    """Buang instructions dari body JSON upstream; biarkan selain JSON apa adanya."""
+    """Strip instructions from JSON response bodies; pass non-JSON through unchanged."""
     if "application/json" not in content_type.lower():
         return body
     try:
@@ -43,7 +43,7 @@ def sanitize_json_body(body: bytes, content_type: str) -> bytes:
 
 
 class HandlerIO:
-    """Potongan handler yang hanya berbicara dengan socket client."""
+    """Handler mixin that communicates solely with the client socket."""
 
     def write_bytes(self, body: bytes) -> bool:
         try:

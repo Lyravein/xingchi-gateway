@@ -1,8 +1,7 @@
-"""Dump body request/response ke disk saat debug nyala.
+"""Per-request debug body dumps to disk when debug mode is enabled.
 
-Menulis file JSON 0600 per request untuk investigasi manual, dijaga lock.
-Tidak menyentuh jaringan, tidak mencatat secret, dan tidak boleh mengubah
-respons ke client; kegagalan apa pun hanya ditulis ke stderr.
+Writes 0600 JSON files per request under a lock for manual inspection.
+Makes no network calls, never writes secrets, and reports errors to stderr only.
 """
 
 from __future__ import annotations
@@ -43,7 +42,7 @@ def clamp_text(text: str, max_bytes: int) -> tuple[str, bool]:
     return encoded[:max_bytes].decode("utf-8", "ignore"), True
 
 def body_field(raw: bytes, max_bytes: int) -> tuple[object, bool]:
-    """Body sebagai objek JSON bila valid; selain itu string yang di-clamp."""
+    """Return parsed JSON when valid, otherwise a clamped UTF-8 string."""
     text, truncated = clamp_text(raw.decode("utf-8", "replace"), max_bytes)
     if not truncated:
         try:

@@ -1,7 +1,7 @@
-"""Konfigurasi gateway dari environment.
+"""Gateway configuration loaded from environment variables and .env.
 
-Memuat nilai env, memberi default, dan memvalidasi batasannya.
-Tidak membuka koneksi jaringan atau menjalankan server.
+Loads environment values, applies defaults, and validates bounds.
+Does not open network connections or start the server.
 """
 
 from __future__ import annotations

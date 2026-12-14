@@ -1,7 +1,7 @@
-"""Terjemahan protokol Chat Completions <-> Responses.
+"""Chat Completions <-> Responses protocol translation.
 
-Berisi fungsi murni untuk request, respons non-stream, dan satu event SSE.
-Tidak melakukan I/O, tidak membaca env, dan tidak menulis ke soket.
+Pure functions for request payloads, non-streaming responses, and SSE mapping.
+Performs no I/O, reads no env vars, and touches no sockets.
 """
 
 from __future__ import annotations
@@ -316,7 +316,7 @@ def sanitize_tool_pairs(items: list) -> list:
 def derive_prompt_cache_key(
     model: str, instructions: str, input_items: list
 ) -> str:
-    """Buat prompt_cache_key deterministik per sesi agar cache upstream stabil."""
+    """Derive a deterministic per-session prompt_cache_key for stable upstream caching."""
     first_user = ""
     if isinstance(input_items, list):
         for item in input_items:

@@ -1,7 +1,7 @@
-"""Observasi request, debug dump, dan pencatatan statistik usage.
+"""Request tracing, debug dump hooks, and usage stats recording.
 
-Menyediakan RequestTrace, helper _tokens, dan TraceMixin untuk ProxyMixin.
-Tidak menyentuh jaringan dan tidak menulis respons ke socket client.
+Provides RequestTrace, token extraction helpers, and TraceMixin for ProxyMixin.
+Does not touch upstream networks or write to client sockets.
 """
 
 from __future__ import annotations
@@ -57,7 +57,7 @@ class RequestTrace:
 
 
 class TraceMixin:
-    """Mixin observasi request untuk dump debug dan statistik usage."""
+    """Request observability mixin for debug dumps and usage stats."""
 
     def request_context(self, endpoint: str) -> dict:
         context = getattr(self, "_proxy_context", None)

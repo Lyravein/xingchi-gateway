@@ -1,8 +1,7 @@
-"""Statistik usage per request dalam file JSONL plus agregat untuk admin.
+"""Per-request JSONL usage stats and aggregation for the admin dashboard.
 
-Mencatat satu baris per request model selesai dan membaca ringkasannya.
-Tidak menyentuh jaringan, tidak mencatat secret, dan kegagalan tulis hanya
-dilaporkan ke stderr.
+Appends one record per completed model request and computes summary tables.
+Performs no network I/O, never logs secrets, and reports write errors to stderr.
 """
 
 from __future__ import annotations

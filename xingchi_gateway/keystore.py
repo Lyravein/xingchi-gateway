@@ -1,7 +1,7 @@
-"""Penyimpanan dan pemilihan key upstream dengan hot reload.
+"""Upstream API key storage and round-robin selection with hot reload.
 
-Memiliki lock untuk file dan counter round-robin; tidak melakukan I/O jaringan.
-Secret penuh hanya dikembalikan ke pemanggil upstream, bukan data tampilan.
+Uses a thread lock for file persistence and round-robin counters; performs no
+network I/O. Full secrets are returned only to upstream callers, never to UI views.
 """
 
 from __future__ import annotations

@@ -1,7 +1,15 @@
 .env
+env
+*.env
 __pycache__/
 *.pyc
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+.DS_Store
 keys.json
 stats.jsonl
-stats.jsonl.1
+stats.jsonl.*
 debug/

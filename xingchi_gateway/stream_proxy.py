@@ -1,7 +1,7 @@
-"""Mixin streaming SSE untuk ProxyMixin.
+"""SSE streaming mixin for ProxyMixin.
 
-Mengalirkan passthrough SSE Responses dan menerjemahkan event SSE Responses
-menjadi chunk Chat Completions sambil mencatat usage, keepalive, dan diagnostic log.
+Streams Responses SSE passthrough and translates Responses SSE events into
+Chat Completions chunks with usage tracking, keepalive, and diagnostic logs.
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ def _is_retryable_stream_failure(err_code: object, err_msg: str) -> bool:
 
 
 class _SseKeepalive:
-    """Mengirim komentar SSE ': keepalive' secara periodik saat upstream diam."""
+    """Periodically sends ': keepalive' SSE comments while upstream is silent."""
 
     def __init__(self, handler, interval: float):
         self._handler = handler
@@ -106,7 +106,7 @@ class _SseKeepalive:
 
 
 class StreamMixin:
-    """Potongan proxy yang menangani streaming SSE ke client."""
+    """Proxy mixin handling SSE streaming back to clients."""
 
     def _keepalive_interval(self) -> float:
         config = getattr(self, "config", None)

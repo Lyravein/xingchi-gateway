@@ -1,5 +1,5 @@
-"""Paket gateway xingchi.
+"""xingchi-gateway package.
 
-Berisi konfigurasi, terjemahan protokol, akses upstream, dan server HTTP.
-Tidak berisi entry point; entry point ada di gateway.py di root proyek.
+Contains configuration, protocol translation, upstream pooling, and the HTTP server.
+The executable entrypoint is gateway.py at the repository root (or xingchi-gateway CLI).
 """

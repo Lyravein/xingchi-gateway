@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Entry point gateway: muat konfigurasi lalu jalankan server.
+"""Gateway entrypoint: load configuration and start the HTTP server.
 
-Tidak berisi logika protokol atau terjemahan; semuanya ada di paket.
+Contains no protocol or translation logic; all implementation lives in xingchi_gateway.
 """
 
 from xingchi_gateway.server import run

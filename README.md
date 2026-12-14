@@ -1,6 +1,24 @@
 # xingchi-gateway
 
+[![CI](https://github.com/Lyravein/xingchi-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/Lyravein/xingchi-gateway/actions/workflows/ci.yml)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
+![Zero Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen)
+
 A zero-dependency Python stdlib local gateway for `api.xingchiapi.com`. Because upstream disables `/v1/chat/completions` and rejects non-coding clients, `xingchi-gateway` forwards requests to `POST /v1/responses` with a coding-client `User-Agent` and translates responses (including streaming SSE and tool calls) back to the OpenAI Chat Completions format, alongside `/v1/responses` passthrough.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  Client["OpenAI / Coding Client"] --> Server["server.py (Auth & Routing)"]
+  Server --> Translate["translate.py (Chat <-> Responses)"]
+  Translate --> Compact["compaction.py & pruning.py (Smart Folding + Auto-Prune)"]
+  Compact --> Proxy["proxy.py & stream_proxy.py (Failover, Keepalive, Retry)"]
+  Proxy --> Pool["upstream.py (HTTP/HTTPS Keep-Alive Pool)"]
+  Pool --> Upstream["api.xingchiapi.com /v1/responses"]
+  Server -.-> Admin["admin.py + admin.html (Keys & Usage UI)"]
+  Proxy -.-> Obs["trace.py + stats.py (JSONL Stats & Debug Dumps)"]
+```
 
 ## Features
 
@@ -19,6 +37,13 @@ A zero-dependency Python stdlib local gateway for `api.xingchiapi.com`. Because 
 cp .env.example .env
 # Set XINGCHI_API_KEY in .env (optional if using multi-key mode with GATEWAY_ADMIN_TOKEN or keys.json)
 python3 gateway.py
+```
+
+Or install it locally as a CLI entrypoint (`pyproject.toml`, zero external dependencies):
+
+```bash
+pip install -e .
+xingchi-gateway
 ```
 
 Verify the server is running (`127.0.0.1:8789`, default model `gpt-6.1-sol`):

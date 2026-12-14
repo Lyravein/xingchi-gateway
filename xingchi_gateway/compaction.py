@@ -1,19 +1,25 @@
-"""Kompakasi item input Responses API agar tidak menabrak batas pesan upstream.
+"""Compaction of Responses API input items to stay within upstream message limits.
 
-Fungsi murni tanpa I/O: melipat item lama menjadi blok transcript terstruktur
-secara inkremental (Smart Folding) sambil menjaga pasangan tool call tetap utuh.
+Pure functions with no I/O: incrementally folds older items into structured
+transcript blocks (Smart Folding) while keeping tool call/output pairs intact.
 """
 
 from __future__ import annotations
 
-import json
+from .pruning import (
+    _DEFAULT_PRUNE_BUCKET,
+    _FOLDED_PREFIX,
+    _PRUNED_PREFIX,
+    _extract_item_text,
+    _json_compact,
+    prune_old_tool_outputs,
+)
 
-_FOLDED_PREFIX = "[Earlier conversation history"
 _MAX_FOLDED_BLOCKS = 3
 
 
 def is_input_limit_error(status: int, code: object, message: str) -> bool:
-    """Deteksi respons 400 upstream akibat batas giliran sesi tercapai."""
+    """Detect upstream HTTP 400 responses caused by session turn limits."""
     if status != 400:
         return False
     if code == "session_turn_limit_exceeded":
@@ -23,7 +29,7 @@ def is_input_limit_error(status: int, code: object, message: str) -> bool:
 
 
 def is_agent_payload(body: dict) -> bool:
-    """True bila payload membawa tools atau item function_call."""
+    """Return True when the payload carries tools or function_call items."""
     if not isinstance(body, dict):
         return False
     tools = body.get("tools")
@@ -50,41 +56,6 @@ def _clamp_middle(text: str, max_chars: int) -> str:
     return f"{text[:head]}\n... [truncated {omitted} chars] ...\n{tail_part}"
 
 
-def _extract_item_text(content) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for part in content:
-            if isinstance(part, str):
-                parts.append(part)
-            elif isinstance(part, dict):
-                ptype = part.get("type", "")
-                if ptype in ("input_image", "image_url"):
-                    parts.append("[image]")
-                    continue
-                text = part.get("text")
-                if isinstance(text, str):
-                    parts.append(text)
-        return "".join(parts)
-    if isinstance(content, dict):
-        text = content.get("text")
-        if isinstance(text, str):
-            return text
-    return ""
-
-
-def _json_compact(value) -> str:
-    if isinstance(value, str):
-        return value
-    if value is None:
-        return ""
-    try:
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    except (TypeError, ValueError):
-        return str(value)
-
-
 def _is_folded_block(item) -> bool:
     if not isinstance(item, dict) or item.get("role") != "user":
         return False
@@ -102,7 +73,7 @@ def _strip_folded_header(text: str) -> str:
 
 
 def _render_entry(item, tool_max_chars: int) -> tuple[str, str, str, int]:
-    """Render satu item menjadi (teks, kind, call_id, raw_output_len)."""
+    """Render one item into (text, kind, call_id, raw_output_len)."""
     if isinstance(item, str):
         return (f"[User]: {item}" if item else ""), "message", "", 0
     if not isinstance(item, dict):
@@ -154,7 +125,7 @@ def _render_entry(item, tool_max_chars: int) -> tuple[str, str, str, int]:
 
 
 def _find_clean_cut(items: list, target_cut: int) -> int:
-    """Geser titik potong agar pasangan function_call dan output tidak terpisah."""
+    """Shift cut index so function_call and function_call_output pairs stay together."""
     cut = target_cut
     total = len(items)
     while cut < total:
@@ -219,7 +190,7 @@ def _apply_char_budget(entries: list[list], max_chars: int) -> list[str]:
         total_len += len(new_text) - len(entry[0])
         entry[0] = new_text
 
-    # Fase 1: ringkas output tool paling tua terlebih dahulu menjadi 1 baris
+    # Phase 1: collapse the oldest tool outputs first to one-line stubs
     for entry in entries:
         if entry[1] == "tool_output":
             call_id, raw_len = entry[2], entry[3]
@@ -230,14 +201,14 @@ def _apply_char_budget(entries: list[list], max_chars: int) -> list[str]:
             if total_len <= max_chars:
                 return [e[0] for e in entries]
 
-    # Fase 1.5: ringkas entri reasoning lama sebelum memotong dialog user/assistant
+    # Phase 1.5: collapse older reasoning summaries before trimming user/assistant dialog
     for entry in entries:
         if entry[1] == "reasoning" and len(entry[0]) > 48:
             set_text(entry, "[Reasoning]: [omitted]")
             if total_len <= max_chars:
                 return [e[0] for e in entries]
 
-    # Fase 2: clamp entri panjang selain entri pertama (tujuan awal), lalu entri pertama jika terpaksa
+    # Phase 2: clamp long entries after the first (initial goal), then the first if needed
     for entry in entries[1:]:
         if len(entry[0]) > 800:
             set_text(entry, _clamp_middle(entry[0], 800))
@@ -248,7 +219,7 @@ def _apply_char_budget(entries: list[list], max_chars: int) -> list[str]:
         if total_len <= max_chars:
             return [e[0] for e in entries]
 
-    # Fase 3: pertahankan entri pertama (tujuan awal) + entri terbaru yang muat
+    # Phase 3: preserve the first entry (initial goal) plus the newest entries that fit
     if len(entries) <= 2:
         return [
             _clamp_middle(e[0], max(100, max_chars // max(1, len(entries))))
@@ -353,7 +324,7 @@ def compact_input_items(
     tool_max_chars: int = 4000,
     compact_max_chars: int = 60000,
 ) -> tuple[list, int]:
-    """Ringkas atau pangkas item input awal bila jumlahnya melampaui max_items."""
+    """Fold or drop early input items when the list exceeds max_items."""
     if (
         mode == "off"
         or max_items <= 0
@@ -414,7 +385,7 @@ def compact_responses_body(
     tool_max_chars: int = 4000,
     compact_max_chars: int = 60000,
 ) -> tuple[dict, int]:
-    """Kompakasi array input pada payload Responses API bila diperlukan."""
+    """Compact the input array of a Responses API payload when needed."""
     if not isinstance(body, dict) or not isinstance(body.get("input"), list):
         return body, 0
     compacted, folded = compact_input_items(
@@ -431,112 +402,13 @@ def compact_responses_body(
     return updated, folded
 
 
-_PRUNED_PREFIX = "[Pruned earlier tool output"
-_DEFAULT_PRUNE_BUCKET = 20
-
-
-def _estimate_input_chars(items: list) -> int:
-    total = 0
-    for item in items:
-        if isinstance(item, str):
-            total += len(item)
-            continue
-        if not isinstance(item, dict):
-            total += len(str(item))
-            continue
-        item_type = item.get("type")
-        if item_type == "function_call_output":
-            total += len(_json_compact(item.get("output", "")))
-        elif item_type == "function_call":
-            total += len(_json_compact(item.get("arguments", "")))
-        elif "content" in item:
-            total += len(_extract_item_text(item.get("content", "")))
-        else:
-            total += len(_json_compact(item))
-    return total
-
-
-def _leading_folded_count(items: list) -> int:
-    idx = 0
-    while idx < len(items):
-        item = items[idx]
-        if (
-            isinstance(item, dict)
-            and item.get("role") == "user"
-            and _extract_item_text(item.get("content", "")).startswith(_FOLDED_PREFIX)
-        ):
-            idx += 1
-        else:
-            break
-    return idx
-
-
-def prune_old_tool_outputs(
-    items: list,
-    protect_chars: int = 160000,
-    min_reclaim_chars: int = 40000,
-    trigger_chars: int = 0,
-    bucket_size: int = 0,
-) -> tuple[list, int, int]:
-    """Mask output tool lama secara cache-safe bila total input melewati ambang."""
-    if protect_chars <= 0 or not isinstance(items, list) or not items:
-        return items, 0, 0
-
-    total_chars = _estimate_input_chars(items) if trigger_chars > 0 else 0
-    if trigger_chars > 0 and total_chars <= trigger_chars:
-        return items, 0, 0
-
-    tail_start = _leading_folded_count(items)
-    recent_chars = 0
-    raw_cut = -1
-    for idx in range(len(items) - 1, tail_start - 1, -1):
-        item = items[idx]
-        if not isinstance(item, dict) or item.get("type") != "function_call_output":
-            continue
-        raw_len = len(_json_compact(item.get("output", "")))
-        if recent_chars < protect_chars:
-            recent_chars += raw_len
-            continue
-        raw_cut = idx
-        break
-
-    if raw_cut < tail_start:
-        return items, 0, 0
-
-    cut_end = raw_cut + 1
-    if bucket_size > 1:
-        rel = cut_end - tail_start
-        locked_rel = (rel // bucket_size) * bucket_size
-        if locked_rel > 0:
-            cut_end = tail_start + locked_rel
-        elif trigger_chars <= 0 or total_chars <= int(trigger_chars * 1.5):
-            return items, 0, 0
-
-    candidates: list[tuple[int, str]] = []
-    saved_chars = 0
-    for idx in range(tail_start, cut_end):
-        item = items[idx]
-        if not isinstance(item, dict) or item.get("type") != "function_call_output":
-            continue
-        raw_output = _json_compact(item.get("output", ""))
-        raw_len = len(raw_output)
-        if raw_len <= 600 or raw_output.startswith(_PRUNED_PREFIX):
-            continue
-        placeholder = (
-            f"{_PRUNED_PREFIX} ({raw_len} chars) to keep session fast; "
-            "re-run tool if needed]"
-        )
-        saved = raw_len - len(placeholder)
-        if saved > 0:
-            candidates.append((idx, placeholder))
-            saved_chars += saved
-
-    if not candidates or (min_reclaim_chars > 0 and saved_chars < min_reclaim_chars):
-        return items, 0, 0
-
-    updated = list(items)
-    for idx, placeholder in candidates:
-        entry = dict(updated[idx])
-        entry["output"] = placeholder
-        updated[idx] = entry
-    return updated, len(candidates), saved_chars
+__all__ = [
+    "_DEFAULT_PRUNE_BUCKET",
+    "_FOLDED_PREFIX",
+    "_PRUNED_PREFIX",
+    "compact_input_items",
+    "compact_responses_body",
+    "is_agent_payload",
+    "is_input_limit_error",
+    "prune_old_tool_outputs",
+]
