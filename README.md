@@ -11,7 +11,8 @@ A zero-dependency Python stdlib local gateway for `api.xingchiapi.com`. Because 
 ```mermaid
 flowchart LR
   Client["OpenAI / Coding Client"] --> Server["server.py (Auth & Routing)"]
-  Server --> Translate["translate.py (Chat <-> Responses)"]
+  Server --> Limit["ratelimit.py (RPM, Concurrency & 429 Circuit)"]
+  Limit --> Translate["translate.py (Chat <-> Responses)"]
   Translate --> Compact["compaction.py & pruning.py (Smart Folding + Auto-Prune)"]
   Compact --> Proxy["proxy.py & stream_proxy.py (Failover, Keepalive, Retry)"]
   Proxy --> Pool["upstream.py (HTTP/HTTPS Keep-Alive Pool)"]
