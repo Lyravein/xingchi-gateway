@@ -84,9 +84,10 @@ All settings are read from environment variables (or `.env` in the working direc
 | `GATEWAY_MAX_INPUT_ITEMS` | `90` | Proactive item threshold for agent requests (`0` disables proactive compaction) |
 | `GATEWAY_COMPACT_TOOL_MAX_CHARS` | `4000` | Middle-truncation limit per old tool output in folded history (`0` disables) |
 | `GATEWAY_COMPACT_MAX_CHARS` | `60000` | Total character budget for the folded transcript (`0` disables) |
-| `GATEWAY_PRUNE_PROTECT_CHARS` | `120000` | Recent tool-output character budget kept intact before pruning older outputs (`0` disables) |
-| `GATEWAY_PRUNE_MIN_RECLAIM_CHARS` | `40000` | Minimum characters saved before pruning triggers (keeps prompt-cache prefix stable) |
-| `GATEWAY_PROMPT_CACHE_KEY` | `true` | Send deterministic per-session `prompt_cache_key` (`off` or `false` disables) |
+| `GATEWAY_PRUNE_TRIGGER_CHARS` | `480000` | Total input character threshold (~120k tokens) before auto-pruning activates (`0` disables threshold) |
+| `GATEWAY_PRUNE_PROTECT_CHARS` | `160000` | Recent tool-output character budget kept intact when auto-pruning triggers (`0` disables pruning) |
+| `GATEWAY_PRUNE_MIN_RECLAIM_CHARS` | `40000` | Minimum characters saved before bucket-aligned pruning triggers |
+| `GATEWAY_PROMPT_CACHE_KEY` | `true` | Send deterministic per-session `prompt_cache_key` and `session_id` header (`off` or `false` disables) |
 | `GATEWAY_MAX_REQUEST_BODY` | `16777216` | Maximum inbound request body size in bytes (16 MB; returns `413` if exceeded) |
 | `GATEWAY_KEY_COOLDOWN_SECONDS` | `60` | Base cooldown in seconds when a group key hits `429` (`401` uses at least `300s`) |
 | `GATEWAY_DEBUG_DUMP` | `false` | Set `1`, `true`, or `yes` to write per-request debug JSON dumps |
@@ -147,7 +148,7 @@ Key runtime events are logged to `stderr` (`journalctl`): `COMPACT proactive|rea
 
 Architecture overview and module boundaries are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-Run the full stdlib test suite (79 tests):
+Run the full stdlib test suite (81 tests):
 
 ```bash
 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost python3 -m unittest discover -s tests -t . -v

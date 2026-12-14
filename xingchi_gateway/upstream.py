@@ -55,13 +55,20 @@ class UpstreamStreamError(Exception):
         self.detail = detail
 
 
-def upstream_headers(config: GatewayConfig, api_key: str | None = None) -> dict:
+def upstream_headers(
+    config: GatewayConfig,
+    api_key: str | None = None,
+    session_id: str | None = None,
+) -> dict:
     secret = config.api_key if api_key is None else api_key
-    return {
+    headers = {
         "Authorization": f"Bearer {secret}",
         "Content-Type": "application/json",
         "User-Agent": config.user_agent,
     }
+    if isinstance(session_id, str) and session_id.strip():
+        headers["session_id"] = session_id.strip()
+    return headers
 
 
 def upstream_url(config: GatewayConfig, path: str) -> str:
@@ -240,10 +247,11 @@ def open_upstream(
     path: str,
     body: bytes | None = None,
     api_key: str | None = None,
+    session_id: str | None = None,
 ):
     url = upstream_url(config, path)
     scheme, host, port, target = _split_url(url)
-    headers = upstream_headers(config, api_key)
+    headers = upstream_headers(config, api_key, session_id=session_id)
 
     if _uses_proxy(scheme, host) or scheme not in ("http", "https"):
         request = urllib.request.Request(
@@ -335,10 +343,13 @@ def request_upstream(
     path: str,
     body: bytes | None = None,
     api_key: str | None = None,
+    session_id: str | None = None,
 ):
     """Buka respons upstream; HTTPError/putus jaringan jadi UpstreamFailure."""
     try:
-        response = open_upstream(config, method, path, body, api_key)
+        response = open_upstream(
+            config, method, path, body, api_key, session_id=session_id
+        )
     except urllib.error.HTTPError as exc:
         message, code = parse_error_body(_read_http_error(exc))
         raise UpstreamFailure(exc.code, code, message) from None

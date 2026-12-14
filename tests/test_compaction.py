@@ -640,3 +640,40 @@ class CompactionTests(GatewayTestCase):
         self.assertLessEqual(len(transcript), 1800)
         self.assertIn(goal, transcript)
         self.assertNotIn("r" * 800, transcript)
+
+    def test_79_auto_prune_respects_trigger_chars_and_locks_bucket_prefix(self):
+        from xingchi_gateway.compaction import prune_old_tool_outputs
+
+        def _make_tool_seq(n_pairs: int, size: int = 2000):
+            seq = [{"role": "user", "content": [{"type": "input_text", "text": "Start"}]}]
+            for i in range(n_pairs):
+                seq.append(
+                    {"type": "function_call", "call_id": f"c_{i}", "name": "read", "arguments": "{}"}
+                )
+                seq.append(
+                    {"type": "function_call_output", "call_id": f"c_{i}", "output": chr(65 + (i % 26)) * size}
+                )
+            return seq
+
+        # Di bawah trigger_chars -> tidak prune sama sekali (prefix 100% utuh)
+        small = _make_tool_seq(6, size=2000)
+        out_small, cnt_small, saved_small = prune_old_tool_outputs(
+            small, protect_chars=2000, min_reclaim_chars=1000, trigger_chars=50000, bucket_size=4
+        )
+        self.assertEqual(cnt_small, 0)
+        self.assertEqual(saved_small, 0)
+        self.assertEqual(out_small, small)
+
+        # Di atas trigger_chars dengan bucket_size=4:
+        # Menambah 1 tool output baru (6 -> 7 pair) tidak menggeser prefix yang sudah di-prune!
+        seq6 = _make_tool_seq(6, size=2000)
+        seq7 = _make_tool_seq(7, size=2000)
+        p6, c6, _ = prune_old_tool_outputs(
+            seq6, protect_chars=3000, min_reclaim_chars=1000, trigger_chars=10000, bucket_size=4
+        )
+        p7, c7, _ = prune_old_tool_outputs(
+            seq7, protect_chars=3000, min_reclaim_chars=1000, trigger_chars=10000, bucket_size=4
+        )
+        self.assertGreater(c6, 0)
+        self.assertEqual(c6, c7)
+        self.assertEqual(p6, p7[: len(p6)])

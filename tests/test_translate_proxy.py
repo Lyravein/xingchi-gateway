@@ -801,3 +801,55 @@ class TranslateProxyTests(GatewayTestCase):
         self.assertEqual(
             payload["usage"]["completion_tokens_details"], {"reasoning_tokens": 12}
         )
+
+    def test_80_upstream_receives_deterministic_session_id_header(self):
+        import uuid
+
+        self.upstream.fixture["responses_payload"] = {
+            "id": "resp_sid",
+            "model": "gpt-6.1-sol",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+            "usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
+        }
+        status1, _, _ = self.post_chat(
+            {
+                "model": "gpt-6.1-sol",
+                "messages": [
+                    {"role": "system", "content": "Stable system"},
+                    {"role": "user", "content": "Session alpha start"},
+                ],
+            }
+        )
+        self.assertEqual(status1, 200)
+        h1 = {k.lower(): v for k, v in self.upstream.requests[-1]["headers"].items()}
+
+        status2, _, _ = self.post_chat(
+            {
+                "model": "gpt-6.1-sol",
+                "messages": [
+                    {"role": "system", "content": "Stable system"},
+                    {"role": "user", "content": "Session alpha start"},
+                    {"role": "assistant", "content": "ok"},
+                    {"role": "user", "content": "Follow-up turn"},
+                ],
+            }
+        )
+        self.assertEqual(status2, 200)
+        h2 = {k.lower(): v for k, v in self.upstream.requests[-1]["headers"].items()}
+
+        status3, _, _ = self.post_chat(
+            {
+                "model": "gpt-6.1-sol",
+                "messages": [
+                    {"role": "system", "content": "Stable system"},
+                    {"role": "user", "content": "Different session beta"},
+                ],
+            }
+        )
+        self.assertEqual(status3, 200)
+        h3 = {k.lower(): v for k, v in self.upstream.requests[-1]["headers"].items()}
+
+        self.assertIn("session_id", h1)
+        uuid.UUID(h1["session_id"])
+        self.assertEqual(h1["session_id"], h2["session_id"])
+        self.assertNotEqual(h1["session_id"], h3["session_id"])

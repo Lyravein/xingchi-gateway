@@ -432,30 +432,94 @@ def compact_responses_body(
 
 
 _PRUNED_PREFIX = "[Pruned earlier tool output"
+_DEFAULT_PRUNE_BUCKET = 20
+
+
+def _estimate_input_chars(items: list) -> int:
+    total = 0
+    for item in items:
+        if isinstance(item, str):
+            total += len(item)
+            continue
+        if not isinstance(item, dict):
+            total += len(str(item))
+            continue
+        item_type = item.get("type")
+        if item_type == "function_call_output":
+            total += len(_json_compact(item.get("output", "")))
+        elif item_type == "function_call":
+            total += len(_json_compact(item.get("arguments", "")))
+        elif "content" in item:
+            total += len(_extract_item_text(item.get("content", "")))
+        else:
+            total += len(_json_compact(item))
+    return total
+
+
+def _leading_folded_count(items: list) -> int:
+    idx = 0
+    while idx < len(items):
+        item = items[idx]
+        if (
+            isinstance(item, dict)
+            and item.get("role") == "user"
+            and _extract_item_text(item.get("content", "")).startswith(_FOLDED_PREFIX)
+        ):
+            idx += 1
+        else:
+            break
+    return idx
 
 
 def prune_old_tool_outputs(
     items: list,
-    protect_chars: int = 120000,
+    protect_chars: int = 160000,
     min_reclaim_chars: int = 40000,
+    trigger_chars: int = 0,
+    bucket_size: int = 0,
 ) -> tuple[list, int, int]:
-    """Mask output tool lama di luar buffer terbaru untuk menjaga ukuran token."""
+    """Mask output tool lama secara cache-safe bila total input melewati ambang."""
     if protect_chars <= 0 or not isinstance(items, list) or not items:
         return items, 0, 0
 
+    total_chars = _estimate_input_chars(items) if trigger_chars > 0 else 0
+    if trigger_chars > 0 and total_chars <= trigger_chars:
+        return items, 0, 0
+
+    tail_start = _leading_folded_count(items)
     recent_chars = 0
+    raw_cut = -1
+    for idx in range(len(items) - 1, tail_start - 1, -1):
+        item = items[idx]
+        if not isinstance(item, dict) or item.get("type") != "function_call_output":
+            continue
+        raw_len = len(_json_compact(item.get("output", "")))
+        if recent_chars < protect_chars:
+            recent_chars += raw_len
+            continue
+        raw_cut = idx
+        break
+
+    if raw_cut < tail_start:
+        return items, 0, 0
+
+    cut_end = raw_cut + 1
+    if bucket_size > 1:
+        rel = cut_end - tail_start
+        locked_rel = (rel // bucket_size) * bucket_size
+        if locked_rel > 0:
+            cut_end = tail_start + locked_rel
+        elif trigger_chars <= 0 or total_chars <= int(trigger_chars * 1.5):
+            return items, 0, 0
+
     candidates: list[tuple[int, str]] = []
     saved_chars = 0
-
-    for idx in range(len(items) - 1, -1, -1):
+    for idx in range(tail_start, cut_end):
         item = items[idx]
         if not isinstance(item, dict) or item.get("type") != "function_call_output":
             continue
         raw_output = _json_compact(item.get("output", ""))
         raw_len = len(raw_output)
-        if recent_chars < protect_chars:
-            recent_chars += raw_len
-            continue
         if raw_len <= 600 or raw_output.startswith(_PRUNED_PREFIX):
             continue
         placeholder = (

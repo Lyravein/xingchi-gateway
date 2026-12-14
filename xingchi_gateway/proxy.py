@@ -11,6 +11,7 @@ import http.client
 import json
 import sys
 import time
+import uuid
 
 from . import compaction
 from .config import DEFAULT_MODEL
@@ -94,6 +95,7 @@ class ProxyMixin(TraceMixin, StreamMixin):
         body: bytes | None,
         candidates: list[dict],
         trace: RequestTrace | None = None,
+        session_id: str | None = None,
     ):
         """Buka upstream dengan failover key grup saat 429/401/403."""
         last_failure = None
@@ -111,7 +113,12 @@ class ProxyMixin(TraceMixin, StreamMixin):
                 attempt_started = time.monotonic()
                 try:
                     response = request_upstream(
-                        self.config, method, path, body, api_key=secret
+                        self.config,
+                        method,
+                        path,
+                        body,
+                        api_key=secret,
+                        session_id=session_id,
                     )
                     status = response.status
                     content_type = response.headers.get(
@@ -238,6 +245,8 @@ class ProxyMixin(TraceMixin, StreamMixin):
                         compacted["input"],
                         protect_chars=self.config.prune_protect_chars,
                         min_reclaim_chars=self.config.prune_min_reclaim_chars,
+                        trigger_chars=self.config.prune_trigger_chars,
+                        bucket_size=compaction._DEFAULT_PRUNE_BUCKET,
                     )
                 )
                 if pruned_count > 0:
@@ -274,10 +283,22 @@ class ProxyMixin(TraceMixin, StreamMixin):
         else:
             upstream_body = raw_fallback
 
+        cache_key_val = compacted.get("prompt_cache_key")
+        session_id = (
+            str(uuid.uuid5(uuid.NAMESPACE_URL, f"xingchi-gateway:{cache_key_val.strip()}"))
+            if isinstance(cache_key_val, str) and cache_key_val.strip()
+            else None
+        )
         self._last_upstream_body = upstream_body
+        self._last_session_id = session_id
         trace.started = time.monotonic()
         response, status, content_type, failure = self.open_with_failover(
-            "POST", "/v1/responses", upstream_body, candidates, trace=trace
+            "POST",
+            "/v1/responses",
+            upstream_body,
+            candidates,
+            trace=trace,
+            session_id=session_id,
         )
         if (
             response is None
@@ -314,7 +335,12 @@ class ProxyMixin(TraceMixin, StreamMixin):
                 ).encode("utf-8")
                 self._last_upstream_body = retry_body
                 response, status, content_type, failure = self.open_with_failover(
-                    "POST", "/v1/responses", retry_body, candidates, trace=trace
+                    "POST",
+                    "/v1/responses",
+                    retry_body,
+                    candidates,
+                    trace=trace,
+                    session_id=session_id,
                 )
         return response, status, content_type, failure
 
@@ -455,10 +481,16 @@ class ProxyMixin(TraceMixin, StreamMixin):
         if responses_body.get("stream") is True:
             trace.stream = True
             retry_body = getattr(self, "_last_upstream_body", None)
+            retry_sid = getattr(self, "_last_session_id", None)
             reopen = (
                 (
                     lambda: self.open_with_failover(
-                        "POST", "/v1/responses", retry_body, resolved, trace=trace
+                        "POST",
+                        "/v1/responses",
+                        retry_body,
+                        resolved,
+                        trace=trace,
+                        session_id=retry_sid,
                     )
                 )
                 if retry_body is not None

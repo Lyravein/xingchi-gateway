@@ -21,7 +21,8 @@ DEFAULT_COMPACT_MAX_CHARS = 60000
 DEFAULT_MAX_REQUEST_BODY = 16 * 1024 * 1024
 DEFAULT_KEY_COOLDOWN_SECONDS = 60.0
 DEFAULT_SSE_KEEPALIVE_SECONDS = 15.0
-DEFAULT_PRUNE_PROTECT_CHARS = 120000
+DEFAULT_PRUNE_TRIGGER_CHARS = 480000
+DEFAULT_PRUNE_PROTECT_CHARS = 160000
 DEFAULT_PRUNE_MIN_RECLAIM_CHARS = 40000
 _TRUE_VALUES = {"1", "true", "yes"}
 _FALSE_VALUES = {"0", "false", "no", "off"}
@@ -48,6 +49,7 @@ class GatewayConfig:
     max_request_body: int = DEFAULT_MAX_REQUEST_BODY
     key_cooldown_seconds: float = DEFAULT_KEY_COOLDOWN_SECONDS
     sse_keepalive_seconds: float = DEFAULT_SSE_KEEPALIVE_SECONDS
+    prune_trigger_chars: int = DEFAULT_PRUNE_TRIGGER_CHARS
     prune_protect_chars: int = DEFAULT_PRUNE_PROTECT_CHARS
     prune_min_reclaim_chars: int = DEFAULT_PRUNE_MIN_RECLAIM_CHARS
     prompt_cache_key_enabled: bool = True
@@ -248,6 +250,9 @@ def config_from_env() -> GatewayConfig:
         sse_keepalive_seconds=_env_non_negative_float(
             None, "GATEWAY_SSE_KEEPALIVE_SECONDS", DEFAULT_SSE_KEEPALIVE_SECONDS
         ),
+        prune_trigger_chars=_env_non_negative_int(
+            None, "GATEWAY_PRUNE_TRIGGER_CHARS", DEFAULT_PRUNE_TRIGGER_CHARS
+        ),
         prune_protect_chars=_env_non_negative_int(
             None, "GATEWAY_PRUNE_PROTECT_CHARS", DEFAULT_PRUNE_PROTECT_CHARS
         ),
@@ -311,6 +316,7 @@ def create_config(
     max_request_body: int | None = None,
     key_cooldown_seconds: float | None = None,
     sse_keepalive_seconds: float | None = None,
+    prune_trigger_chars: int | None = None,
     prune_protect_chars: int | None = None,
     prune_min_reclaim_chars: int | None = None,
     prompt_cache_key_enabled: bool | None = None,
@@ -384,6 +390,11 @@ def create_config(
             sse_keepalive_seconds,
             "GATEWAY_SSE_KEEPALIVE_SECONDS",
             DEFAULT_SSE_KEEPALIVE_SECONDS,
+        ),
+        prune_trigger_chars=_env_non_negative_int(
+            prune_trigger_chars,
+            "GATEWAY_PRUNE_TRIGGER_CHARS",
+            DEFAULT_PRUNE_TRIGGER_CHARS,
         ),
         prune_protect_chars=_env_non_negative_int(
             prune_protect_chars,
