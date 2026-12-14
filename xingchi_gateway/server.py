@@ -23,6 +23,7 @@ from .config import (
 from .handler_io import HandlerIO, close_quietly, sanitize_json_body
 from .keystore import KeyStore
 from .proxy import ProxyMixin
+from .ratelimit import RateLimiter
 
 HEALTH_PAYLOAD = {
     "service": "xingchi-gateway",
@@ -39,6 +40,7 @@ class GatewayServer(ThreadingHTTPServer):
     def __init__(self, server_address, config: GatewayConfig):
         self.gateway_config = config
         self.keystore = KeyStore(config.keys_file)
+        self.ratelimiter = RateLimiter.from_config(config)
         super().__init__(server_address, GatewayHandler)
 
 
@@ -172,6 +174,38 @@ class GatewayHandler(HandlerIO, ProxyMixin, BaseHTTPRequestHandler):
             return
         self.send_not_found()
 
+    def _dispatch_inference(
+        self, group: str, key_label: str, kind: str, candidates: list[dict] | None = None
+    ) -> None:
+        self.set_proxy_context(group, key_label, kind)
+        limiter = getattr(self.server, "ratelimiter", None)
+        if limiter is not None:
+            client_ip = self.client_address[0] if self.client_address else ""
+            wait = limiter.check_rpm(f"{group}:{client_ip}")
+            if wait > 0:
+                sys.stderr.write(
+                    f"RATE_LIMIT {self.request_path()} group={group} retry_after={wait}s\n"
+                )
+                self.send_rate_limited(wait, f"Rate limit exceeded; retry after {wait}s")
+                return
+            if not limiter.acquire_slot():
+                sys.stderr.write(
+                    f"CONCURRENCY_LIMIT {self.request_path()} group={group} max={limiter.max_concurrent}\n"
+                )
+                self.send_rate_limited(
+                    2, "Too many concurrent requests; please retry shortly",
+                    "concurrency_limit_exceeded",
+                )
+                return
+        try:
+            if kind == "responses":
+                self.proxy_responses(candidates=candidates)
+            else:
+                self.proxy_chat_completions(candidates=candidates)
+        finally:
+            if limiter is not None:
+                limiter.release_slot()
+
     def do_POST(self):
         if handle_admin(self, self.server.keystore):
             return
@@ -179,12 +213,10 @@ class GatewayHandler(HandlerIO, ProxyMixin, BaseHTTPRequestHandler):
             return
         path = self.request_path()
         if path == "/v1/responses":
-            self.set_proxy_context("default", "env", "responses")
-            self.proxy_responses()
+            self._dispatch_inference("default", "env", "responses")
             return
         if path == "/v1/chat/completions":
-            self.set_proxy_context("default", "env", "chat")
-            self.proxy_chat_completions()
+            self._dispatch_inference("default", "env", "chat")
             return
         route = self.parse_group_route()
         if route:
@@ -201,13 +233,9 @@ class GatewayHandler(HandlerIO, ProxyMixin, BaseHTTPRequestHandler):
                 return
             label = candidates[0].get("label")
             kind = "responses" if endpoint == "/v1/responses" else "chat"
-            self.set_proxy_context(
-                slug, label if isinstance(label, str) else "", kind
+            self._dispatch_inference(
+                slug, label if isinstance(label, str) else "", kind, candidates=candidates
             )
-            if kind == "responses":
-                self.proxy_responses(candidates=candidates)
-            else:
-                self.proxy_chat_completions(candidates=candidates)
             return
         self.send_not_found()
 

@@ -68,13 +68,36 @@ class HandlerIO:
             self.write_bytes(body)
 
     def send_error_body(
-        self, status: int, error_type: str, code, message: str
+        self,
+        status: int,
+        error_type: str,
+        code,
+        message: str,
+        extra_headers: dict | None = None,
     ) -> None:
         self.close_connection = True
         error: dict = {"message": message, "type": error_type}
         if code is not None:
             error["code"] = code
-        self.send_json(status, {"error": error}, headers={"Connection": "close"})
+        headers = {"Connection": "close"}
+        if extra_headers:
+            headers.update(extra_headers)
+        self.send_json(status, {"error": error}, headers=headers)
+
+    def send_rate_limited(
+        self,
+        retry_after: int,
+        message: str = "Too many requests",
+        code: str = "rate_limit_exceeded",
+    ) -> None:
+        wait = max(1, int(retry_after))
+        self.send_error_body(
+            429,
+            "rate_limit_error",
+            code,
+            message,
+            extra_headers={"Retry-After": str(wait)},
+        )
 
     def send_unauthorized(self) -> None:
         self.send_error_body(401, "unauthorized", "unauthorized", "Unauthorized")
@@ -100,11 +123,17 @@ class HandlerIO:
         )
 
     def send_failure(self, failure: UpstreamFailure) -> None:
+        extra = (
+            {"Retry-After": str(max(1, int(failure.retry_after)))}
+            if failure.retry_after is not None
+            else None
+        )
         self.send_error_body(
             failure.status,
             failure.error_type,
             failure.code if failure.code not in (None, "") else None,
             failure.message,
+            extra_headers=extra,
         )
 
     def _max_request_body(self) -> int:

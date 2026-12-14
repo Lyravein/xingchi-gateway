@@ -24,6 +24,10 @@ DEFAULT_SSE_KEEPALIVE_SECONDS = 15.0
 DEFAULT_PRUNE_TRIGGER_CHARS = 480000
 DEFAULT_PRUNE_PROTECT_CHARS = 160000
 DEFAULT_PRUNE_MIN_RECLAIM_CHARS = 40000
+DEFAULT_RATE_LIMIT_RPM = 0
+DEFAULT_RATE_LIMIT_BURST = 0
+DEFAULT_MAX_CONCURRENT = 0
+DEFAULT_UPSTREAM_429_COOLDOWN = 30.0
 _TRUE_VALUES = {"1", "true", "yes"}
 _FALSE_VALUES = {"0", "false", "no", "off"}
 
@@ -53,6 +57,10 @@ class GatewayConfig:
     prune_protect_chars: int = DEFAULT_PRUNE_PROTECT_CHARS
     prune_min_reclaim_chars: int = DEFAULT_PRUNE_MIN_RECLAIM_CHARS
     prompt_cache_key_enabled: bool = True
+    rate_limit_rpm: int = DEFAULT_RATE_LIMIT_RPM
+    rate_limit_burst: int = DEFAULT_RATE_LIMIT_BURST
+    max_concurrent: int = DEFAULT_MAX_CONCURRENT
+    upstream_429_cooldown: float = DEFAULT_UPSTREAM_429_COOLDOWN
 
 
 def load_dotenv(path: str = ".env") -> None:
@@ -264,6 +272,18 @@ def config_from_env() -> GatewayConfig:
         prompt_cache_key_enabled=_env_flag_default_true(
             None, "GATEWAY_PROMPT_CACHE_KEY"
         ),
+        rate_limit_rpm=_env_non_negative_int(
+            None, "GATEWAY_RATE_LIMIT_RPM", DEFAULT_RATE_LIMIT_RPM
+        ),
+        rate_limit_burst=_env_non_negative_int(
+            None, "GATEWAY_RATE_LIMIT_BURST", DEFAULT_RATE_LIMIT_BURST
+        ),
+        max_concurrent=_env_non_negative_int(
+            None, "GATEWAY_MAX_CONCURRENT", DEFAULT_MAX_CONCURRENT
+        ),
+        upstream_429_cooldown=_env_non_negative_float(
+            None, "GATEWAY_UPSTREAM_429_COOLDOWN", DEFAULT_UPSTREAM_429_COOLDOWN
+        ),
     )
 
 
@@ -320,6 +340,10 @@ def create_config(
     prune_protect_chars: int | None = None,
     prune_min_reclaim_chars: int | None = None,
     prompt_cache_key_enabled: bool | None = None,
+    rate_limit_rpm: int | None = None,
+    rate_limit_burst: int | None = None,
+    max_concurrent: int | None = None,
+    upstream_429_cooldown: float | None = None,
 ) -> GatewayConfig:
     env_api_key = os.environ.get("XINGCHI_API_KEY", "")
     resolved_api_key = (env_api_key if api_key is None else api_key).strip()
@@ -408,5 +432,19 @@ def create_config(
         ),
         prompt_cache_key_enabled=_env_flag_default_true(
             prompt_cache_key_enabled, "GATEWAY_PROMPT_CACHE_KEY"
+        ),
+        rate_limit_rpm=_env_non_negative_int(
+            rate_limit_rpm, "GATEWAY_RATE_LIMIT_RPM", DEFAULT_RATE_LIMIT_RPM
+        ),
+        rate_limit_burst=_env_non_negative_int(
+            rate_limit_burst, "GATEWAY_RATE_LIMIT_BURST", DEFAULT_RATE_LIMIT_BURST
+        ),
+        max_concurrent=_env_non_negative_int(
+            max_concurrent, "GATEWAY_MAX_CONCURRENT", DEFAULT_MAX_CONCURRENT
+        ),
+        upstream_429_cooldown=_env_non_negative_float(
+            upstream_429_cooldown,
+            "GATEWAY_UPSTREAM_429_COOLDOWN",
+            DEFAULT_UPSTREAM_429_COOLDOWN,
         ),
     )

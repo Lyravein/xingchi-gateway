@@ -91,11 +91,19 @@ class ProxyMixin(TraceMixin, StreamMixin):
         trace: RequestTrace | None = None,
         session_id: str | None = None,
     ):
-        """Open upstream with group key failover on 429/401."""
+        """Open upstream with group key failover and 429 circuit breaker."""
+        limiter = getattr(self.server, "ratelimiter", None)
         last_failure = None
+        skipped_cd: tuple[int, str] | None = None
         total = len(candidates)
         for index, candidate in enumerate(candidates):
             secret = candidate.get("secret", "")
+            if limiter is not None:
+                rem, reason = limiter.circuit_status(secret)
+                if rem > 0:
+                    if skipped_cd is None or rem < skipped_cd[0]:
+                        skipped_cd = (rem, reason)
+                    continue
             if trace is not None:
                 label = candidate.get("label")
                 if isinstance(label, str) and label:
@@ -113,6 +121,8 @@ class ProxyMixin(TraceMixin, StreamMixin):
                     content_type = response.headers.get("Content-Type", "application/json")
                     if status < 400:
                         self._mark_key_healthy(candidate)
+                        if limiter is not None:
+                            limiter.record_upstream_ok(secret)
                         return response, status, content_type, None
                     try:
                         error_body = response.read()
@@ -142,18 +152,29 @@ class ProxyMixin(TraceMixin, StreamMixin):
                 break
 
             last_failure = failure
+            if failure.status == 429 and limiter is not None:
+                cd = limiter.record_upstream_429(secret, failure.message)
+                if cd > 0:
+                    failure.retry_after = max(1, int(cd))
             cooldown = self._failover_cooldown(failure.status)
             if cooldown is not None:
                 self._mark_key_failed(candidate, cooldown)
                 if index + 1 < total:
                     route = trace.context["route"] if trace is not None else path
-                    next_cand = candidates[index + 1]
-                    next_label = next_cand.get("label") or f"idx:{index + 1}"
-                    self._log_event(
-                        f"FAILOVER {route} status={failure.status} next={next_label}"
-                    )
+                    next_label = candidates[index + 1].get("label") or f"idx:{index + 1}"
+                    self._log_event(f"FAILOVER {route} status={failure.status} next={next_label}")
                     continue
             break
+
+        if last_failure is None and skipped_cd is not None:
+            rem, reason = skipped_cd
+            route = trace.context["route"] if trace is not None else path
+            self._log_event(f"CIRCUIT_OPEN {route} remaining={rem}s")
+            msg = (
+                f"Upstream rate limited (retry in {rem}s): {reason}"
+                if reason else f"Upstream rate limited (retry in {rem}s)"
+            )
+            last_failure = UpstreamFailure(429, "upstream_cooldown", msg, retry_after=rem)
 
         return None, None, None, last_failure
 

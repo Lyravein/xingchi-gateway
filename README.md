@@ -26,7 +26,7 @@ flowchart LR
 - **Chat Completions <-> Responses translation**: Supports streaming SSE, `tools`, `tool_choice` (string or object), `image_url`, `reasoning_effort`, `response_format`, and `usage` mapping.
 - **100-message session limit bypass (Smart Folding)**: Proactively folds older agent history into a structured transcript message (`GATEWAY_MAX_INPUT_ITEMS=90`), caps transcript size (`GATEWAY_COMPACT_MAX_CHARS=60000`), and retries 1x reactively if upstream returns `session_turn_limit_exceeded`.
 - **Tool-calling hardening**: Sanitizes orphan `function_call_output` / dangling `function_call` pairs, recovers streaming tool arguments from `.done` events, and preserves `finish_reason: "tool_calls"` on early stream termination.
-- **Multi-key groups & failover**: Round-robin key pools per route slug (`/slug/v1/...`) with automatic failover and cooldown on `429`/`401` (`403` passed through as-is), managed live via `/admin` without restarting.
+- **Multi-key groups, failover & rate limiting**: Round-robin key pools per route slug (`/slug/v1/...`) with automatic failover and cooldown on `429`/`401` (`403` passed through as-is), upstream `429` circuit breaker (works for both single `env` keys and multi-key groups, with `Retry-After` and automatic escalation on account suspension), plus optional inbound RPM/burst and concurrency caps.
 - **Upstream connection pooling**: Thread-safe stdlib HTTP/HTTPS keep-alive pool with automatic stale-socket retry (falls back to `urllib` when an HTTP/HTTPS proxy is configured).
 - **Streaming resilience**: Emits an initial readiness chunk on `response.created`/`in_progress`, sends periodic `: keepalive` SSE comments during long reasoning pauses, recovers text/tool arguments from `.done` and `response.completed`, retries once on instant `502`/`503`/`504` drops and pre-content `response.failed` errors, and avoids faking `finish_reason: "stop"` on truncated streams.
 - **Observability**: Per-request JSONL usage stats (`stats.jsonl` with 5 MB rotation and `cached_tokens` tracking), `/admin` Usage dashboard, stderr diagnostic logs (`COMPACT`, `PRUNE`, `RETRY`, `FAILOVER`, `STREAM_RETRY`, `STREAM_FINISH`, `STREAM_INCOMPLETE`), and opt-in `0600` debug body dumps.
@@ -115,6 +115,10 @@ All settings are read from environment variables (or `.env` in the working direc
 | `GATEWAY_PROMPT_CACHE_KEY` | `true` | Send deterministic per-session `prompt_cache_key` and `session_id` header (`off` or `false` disables) |
 | `GATEWAY_MAX_REQUEST_BODY` | `16777216` | Maximum inbound request body size in bytes (16 MB; returns `413` if exceeded) |
 | `GATEWAY_KEY_COOLDOWN_SECONDS` | `60` | Base cooldown in seconds when a group key hits `429` (`401` uses at least `300s`) |
+| `GATEWAY_RATE_LIMIT_RPM` | `0` | Optional inbound rate limit in requests per minute per group/client (`0` disables) |
+| `GATEWAY_RATE_LIMIT_BURST` | `0` | Optional token-bucket burst size (`0` auto-sizes from RPM when RPM > 0) |
+| `GATEWAY_MAX_CONCURRENT` | `0` | Optional maximum concurrent in-flight inference requests (`0` disables) |
+| `GATEWAY_UPSTREAM_429_COOLDOWN` | `30` | Upstream `429` circuit breaker cooldown in seconds; escalates to `120s` on account suspension (`0` disables) |
 | `GATEWAY_DEBUG_DUMP` | `false` | Set `1`, `true`, or `yes` to write per-request debug JSON dumps |
 | `GATEWAY_DEBUG_DIR` | `<keys_dir>/debug` | Output directory for debug dumps |
 | `GATEWAY_DEBUG_MAX_BODY` | `262144` | Max bytes stored per debug dump body (256 KB) |
@@ -162,7 +166,7 @@ Updating an existing git-cloned deployment:
 git -C /opt/xingchi-gateway pull --ff-only && systemctl --user restart xingchi-gateway.service
 ```
 
-Key runtime events are logged to `stderr` (`journalctl`): `COMPACT proactive|reactive ...`, `PRUNE ...`, `RETRY ...`, `FAILOVER ...`, `STREAM_RETRY ...`, `STREAM_FINISH ...`, and `STREAM_INCOMPLETE ... reason=...`.
+Key runtime events are logged to `stderr` (`journalctl`): `COMPACT proactive|reactive ...`, `PRUNE ...`, `RETRY ...`, `FAILOVER ...`, `RATE_LIMIT ...`, `CONCURRENCY_LIMIT ...`, `CIRCUIT_OPEN ...`, `STREAM_RETRY ...`, `STREAM_FINISH ...`, and `STREAM_INCOMPLETE ... reason=...`.
 
 ## Debug Dump & Usage Statistics
 
@@ -173,7 +177,7 @@ Key runtime events are logged to `stderr` (`journalctl`): `COMPACT proactive|rea
 
 Architecture overview and module boundaries are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-Run the full stdlib test suite (81 tests):
+Run the full stdlib test suite:
 
 ```bash
 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost python3 -m unittest discover -s tests -t . -v

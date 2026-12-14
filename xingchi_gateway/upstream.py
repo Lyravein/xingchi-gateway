@@ -44,6 +44,7 @@ class UpstreamFailure(Exception):
     code: object
     message: str
     error_type: str = "upstream_error"
+    retry_after: int | None = None
 
 
 class UpstreamStreamError(Exception):

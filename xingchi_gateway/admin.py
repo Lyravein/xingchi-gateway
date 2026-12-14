@@ -312,10 +312,16 @@ def reset_key_cooldown(handler, keystore: KeyStore, slug: str, key_id: str) -> N
         handler.send_error_body(404, "not_found", "not_found", "Group not found")
         return
     keys = group.get("keys") or []
-    if not any(isinstance(k, dict) and k.get("id") == key_id for k in keys):
+    target = next(
+        (k for k in keys if isinstance(k, dict) and k.get("id") == key_id), None
+    )
+    if target is None:
         handler.send_error_body(404, "not_found", "not_found", "Key not found")
         return
     keystore.mark_key_healthy(key_id)
+    limiter = getattr(handler.server, "ratelimiter", None)
+    if limiter is not None and isinstance(target.get("secret"), str):
+        limiter.reset_circuit(target["secret"])
     handler.send_json(200, {"reset": True})
 
 
