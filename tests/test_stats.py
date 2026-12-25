@@ -362,3 +362,85 @@ class StatsTests(GatewayTestCase):
                 )
             finally:
                 self.stop_admin_server(server, thread)
+
+    def test_90_stats_records_detailed_message_turns_tools_session_and_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "stats.jsonl")
+            self.upstream.fixture["responses_payload"] = {
+                "id": "resp_detail",
+                "model": "gpt-6.1-sol",
+                "output": [],
+                "usage": {
+                    "input_tokens": 500,
+                    "output_tokens": 25,
+                    "total_tokens": 525,
+                },
+            }
+            server, thread = self.start_server(
+                stats_file=path, admin_token="admin-secret-test"
+            )
+            try:
+                port = server.server_address[1]
+                chat_with_tools = {
+                    "model": "gpt-6.1-sol",
+                    "tools": [
+                        {"type": "function", "function": {"name": "read_file", "parameters": {}}},
+                        {"type": "function", "function": {"name": "grep", "parameters": {}}},
+                    ],
+                    "messages": [
+                        {"role": "system", "content": "Be concise."},
+                        {"role": "user", "content": "Inspect app"},
+                        {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+                                {"id": "c2", "type": "function", "function": {"name": "grep", "arguments": "{}"}},
+                            ],
+                        },
+                        {"role": "tool", "tool_call_id": "c1", "content": "file body"},
+                        {"role": "tool", "tool_call_id": "c2", "content": "match"},
+                        {"role": "assistant", "content": "Done checking."},
+                        {"role": "user", "content": "Now fix it"},
+                    ],
+                }
+                st1, _ = self.request_port(
+                    port, "POST", "/v1/chat/completions", chat_with_tools,
+                    authorization=GATEWAY_KEY,
+                )
+                self.assertEqual(st1, 200)
+
+                # Simulate upstream 401 error with secret-like token to verify sanitization
+                self.upstream.fixture["responses_status"] = 401
+                self.upstream.fixture["responses_payload"] = {
+                    "error": {
+                        "message": "User account is not active for sk-secret1234567890",
+                        "code": "account_inactive",
+                    }
+                }
+                st2, _ = self.request_port(
+                    port, "POST", "/v1/chat/completions", CHAT_BODY,
+                    authorization=GATEWAY_KEY,
+                )
+                self.assertEqual(st2, 401)
+            finally:
+                self.stop_admin_server(server, thread)
+
+            entries = self.read_lines(path)
+            self.assertEqual(len(entries), 2)
+            ok_entry, err_entry = entries
+            self.assertEqual(ok_entry["input_items"], 7)
+            self.assertEqual(ok_entry["user_msgs"], 2)
+            self.assertEqual(ok_entry["assistant_turns"], 2)
+            self.assertEqual(ok_entry["tool_calls"], 2)
+            self.assertEqual(ok_entry["tool_outputs"], 2)
+            self.assertEqual(ok_entry["tools_count"], 2)
+            self.assertGreater(ok_entry["msg_chars"], 20)
+            self.assertEqual(len(ok_entry.get("session_tag", "")), 8)
+            self.assertNotIn("error", ok_entry)
+
+            self.assertEqual(err_entry["status"], 401)
+            self.assertIn("account_inactive", err_entry["error"])
+            self.assertIn("User account is not active", err_entry["error"])
+            self.assertNotIn("sk-secret1234567890", err_entry["error"])
+            self.assertIn("[redacted]", err_entry["error"])

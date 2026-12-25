@@ -18,7 +18,7 @@ _LOCK = threading.Lock()
 _CACHE_LOCK = threading.Lock()
 _SUMMARY_CACHE: dict[tuple, dict] = {}
 MAX_BYTES = 5_000_000
-RECENT_LIMIT = 20
+RECENT_LIMIT = 30
 _ZERO = {
     "count": 0,
     "errors": 0,

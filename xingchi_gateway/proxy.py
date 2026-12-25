@@ -212,6 +212,7 @@ class ProxyMixin(TraceMixin, StreamMixin):
         trace: RequestTrace,
         *,
         already_sanitized: bool = False,
+        chat_body: dict | None = None,
     ):
         """Sanitize tool pairs, run proactive compaction/pruning, and retry once on 400 turn limit."""
         sanitized_changed = False
@@ -292,6 +293,7 @@ class ProxyMixin(TraceMixin, StreamMixin):
         )
         self._last_upstream_body = upstream_body
         self._last_session_id = session_id
+        self.capture_request_meta(trace, compacted, chat_body=chat_body, session_id=session_id)
         trace.started = time.monotonic()
         response, status, content_type, failure = self.open_with_failover(
             "POST", "/v1/responses", upstream_body, candidates, trace=trace, session_id=session_id
@@ -360,9 +362,11 @@ class ProxyMixin(TraceMixin, StreamMixin):
 
     def _send_open_failure(self, trace: RequestTrace, failure) -> None:
         if failure is not None:
+            self.capture_error(trace, failure.message, failure.code)
             self.dump_response(trace, status=failure.status)
             self.send_failure(failure)
         else:
+            self.capture_error(trace, "Upstream unreachable", "upstream_unreachable")
             self.dump_response(trace, status=502)
             self.send_network_error()
 
@@ -450,7 +454,7 @@ class ProxyMixin(TraceMixin, StreamMixin):
 
         responses_body = translate_chat_request(body)
         response, _, _, failure = self._open_compacted(
-            responses_body, None, resolved, trace, already_sanitized=True
+            responses_body, None, resolved, trace, already_sanitized=True, chat_body=body
         )
         if response is None:
             self._send_open_failure(trace, failure)
@@ -484,14 +488,9 @@ class ProxyMixin(TraceMixin, StreamMixin):
         if not isinstance(upstream_json, dict):
             self.send_network_error()
             return
-
-        chat_payload = translate_responses_to_chat(
-            upstream_json, body.get("model") or DEFAULT_MODEL
-        )
+        chat_payload = translate_responses_to_chat(upstream_json, body.get("model") or DEFAULT_MODEL)
         chat_usage = chat_payload.get("usage")
-        trace.prompt_tokens, trace.completion_tokens = _tokens(
-            chat_usage, "prompt_tokens", "completion_tokens"
-        )
+        trace.prompt_tokens, trace.completion_tokens = _tokens(chat_usage, "prompt_tokens", "completion_tokens")
         trace.cached_tokens = _cached_tokens(chat_usage)
         value, truncated = self.dump_body(trace, upstream_json_bytes)
         self.dump_response(trace, body=value, truncated=truncated)

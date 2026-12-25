@@ -202,3 +202,16 @@ class AdminTests(GatewayTestCase):
         page = ADMIN_HTML_PATH.read_text(encoding="utf-8")
         self.assertIn("cached_tokens", page)
         self.assertIn("Cache", page)
+
+    def test_91_admin_page_displays_detailed_message_log_and_filters(self):
+        page = ADMIN_HTML_PATH.read_text(encoding="utf-8")
+        for token in (
+            "assistant_turns",
+            "input_items",
+            "tool_calls",
+            "session_tag",
+            "Inspect payload",
+            "Filter recent requests by status",
+            "logoutBtn",
+        ):
+            self.assertIn(token, page)

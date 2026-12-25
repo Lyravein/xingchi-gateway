@@ -295,8 +295,16 @@ class StreamMixin:
                                     f"tools={state.next_tool_index}{detail_suffix}"
                                 )
                             sent_completed = True
-                            if trace is not None and event_type != "response.failed":
-                                self.capture_stream_usage(trace, event)
+                            if trace is not None:
+                                if event_type == "response.failed":
+                                    err_code = (
+                                        chunks[-1].get("error", {}).get("code")
+                                        if chunks and isinstance(chunks[-1].get("error"), dict)
+                                        else None
+                                    )
+                                    self.capture_error(trace, err_msg or "response.failed", err_code)
+                                else:
+                                    self.capture_stream_usage(trace, event)
                             if not keepalive.write_done():
                                 disconnected = True
                             break
@@ -312,6 +320,7 @@ class StreamMixin:
                 self.dump_response(trace, stream=True)
 
         if disconnected and not sent_completed:
+            self.capture_error(trace, "client_disconnected")
             self._log_event(
                 f"STREAM_INCOMPLETE {route} reason=client_disconnected "
                 f"text_chars={state.text_chars} tools={state.next_tool_index}"
@@ -320,12 +329,14 @@ class StreamMixin:
         if disconnected or sent_completed or saw_done:
             return
         if stream_error is not None:
+            self.capture_error(trace, stream_error.detail or stream_error.reason, stream_error.reason)
             self._log_event(
                 f"STREAM_INCOMPLETE {route} reason={stream_error.reason} "
                 f"detail={stream_error.detail} text_chars={state.text_chars} "
                 f"tools={state.next_tool_index}"
             )
             return
+        self.capture_error(trace, "upstream_eof")
         self._log_event(
             f"STREAM_INCOMPLETE {route} reason=upstream_eof "
             f"text_chars={state.text_chars} tools={state.next_tool_index}"

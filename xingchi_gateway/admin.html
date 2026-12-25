@@ -1,110 +1,852 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8">
+<html lang="en">
+<head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>xingchi-gateway admin</title>
 <style>
-:root{color-scheme:dark;--bg:#0d1117;--card:#171e28;--border:#2a3442;--text:#e6edf3;--muted:#8b98a9;--accent:#3b82f6;--danger:#b42318;font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+:root{
+  color-scheme:dark;
+  --bg:#0b0f14;
+  --surface:#121821;
+  --nested:#0e141c;
+  --divider:#222e3d;
+  --border:#5c7087;
+  --text:#edf2f7;
+  --text-2:#9fb0c3;
+  --muted:#8fa3b8;
+  --accent:#f59e0b;
+  --accent-hover:#fbbf24;
+  --accent-ink:#0b0f14;
+  --ok:#34d399;
+  --warn:#fbbf24;
+  --err:#fda4af;
+  --danger:#b91c1c;
+  --danger-hover:#991b1b;
+  --radius-sm:6px;
+  --radius-md:10px;
+  --radius-lg:12px;
+  --font-sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --font-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
 *{box-sizing:border-box}
-body{margin:0;padding:32px 20px;background:var(--bg);color:var(--text)}
-main{max-width:880px;margin:0 auto}
-header{margin-bottom:24px}
-h1{margin:0;font-size:24px;letter-spacing:-.01em}
-h2{margin:0 0 14px;font-size:14px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
-.sub{margin:4px 0 0;color:var(--muted);font-size:13px}
-.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:20px;margin:0 0 16px;box-shadow:0 1px 2px rgba(0,0,0,.4)}
+[hidden]{display:none !important}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:var(--font-sans);line-height:1.45;font-size:15px}
+body{padding:clamp(16px,3vw,32px) clamp(12px,2.5vw,24px) 48px}
+main{max-width:1180px;margin:0 auto}
+button,select,summary,label[for]{cursor:pointer}
+button:disabled,select:disabled,input:disabled{cursor:not-allowed;opacity:.55}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.topbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding-bottom:18px;margin-bottom:24px;border-bottom:1px solid var(--divider)}
+.brand h1{margin:0;font-size:clamp(20px,2.6vw,26px);letter-spacing:-.02em;font-weight:700}
+.brand .sub{margin:3px 0 0;color:var(--text-2);font-size:13px}
+.topbar-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.state-tag{font-size:12px;color:var(--ok);font-family:var(--font-mono);padding:4px 8px;border:1px solid var(--divider);border-radius:var(--radius-sm);background:var(--surface)}
+h2{margin:0;font-size:15px;font-weight:600;letter-spacing:-.01em;color:var(--text)}
+h3{margin:0 0 10px;font-size:13px;font-weight:600;color:var(--text-2)}
+.section{background:var(--surface);border:1px solid var(--divider);border-radius:var(--radius-lg);padding:clamp(16px,2.2vw,22px);margin-bottom:20px}
+.section-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px}
+.section-sub{margin:3px 0 0;font-size:13px;color:var(--muted)}
+.login-wrap{max-width:460px;margin:48px auto}
 form{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end}
-.field{display:flex;flex-direction:column;gap:5px;flex:1 1 180px;min-width:0}
-label{font-size:12px;color:var(--muted)}
-input,select{width:100%;padding:9px 11px;background:#0d131b;color:var(--text);border:1px solid var(--border);border-radius:8px;font-size:14px}
-input:focus,select:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(59,130,246,.28)}
-button{padding:9px 16px;border:1px solid var(--border);border-radius:8px;background:#1e2937;color:var(--text);font-size:14px;cursor:pointer;transition:background .15s,border-color .15s}
-button:hover{background:#26364a;border-color:#3a4a5e}
-button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
-button.primary:hover{background:#2f74e8;border-color:#2f74e8}
+.field{display:flex;flex-direction:column;gap:5px;flex:1 1 170px;min-width:0}
+label{font-size:12px;font-weight:500;color:var(--text-2)}
+input,select{width:100%;min-height:42px;padding:8px 11px;background:var(--nested);color:var(--text);border:1px solid var(--border);border-radius:var(--radius-sm);font-size:14px;font-family:inherit}
+button{min-height:42px;padding:8px 15px;border:1px solid var(--border);border-radius:var(--radius-sm);background:#1b2432;color:var(--text);font-size:14px;font-weight:500;font-family:inherit;transition:background .12s,border-color .12s}
+button:hover:not(:disabled){background:#243043;border-color:#7890aa}
+button:active:not(:disabled){background:#16202d}
+button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);font-weight:700}
+button.primary:hover:not(:disabled){background:var(--accent-hover);border-color:var(--accent-hover)}
+button.primary:active:not(:disabled){background:#d97706}
 button.danger{background:var(--danger);border-color:var(--danger);color:#fff}
-button.danger:hover{background:#9a1c13;border-color:#9a1c13}
-.group{border:1px solid var(--border);border-radius:10px;padding:14px;margin:0 0 12px;background:#131a24}
+button.danger:hover:not(:disabled){background:var(--danger-hover);border-color:var(--danger-hover)}
+button.compact{min-height:34px;padding:5px 10px;font-size:12px}
+.strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:18px}
+.metric{background:var(--nested);border:1px solid var(--divider);border-radius:var(--radius-md);padding:12px 14px}
+.metric-label{font-size:12px;color:var(--muted);margin-bottom:4px}
+.metric-val{font-family:var(--font-mono);font-size:clamp(17px,2vw,21px);font-weight:600;font-variant-numeric:tabular-nums;color:var(--text)}
+.metric-note{font-size:12px;color:var(--text-2);margin-top:2px;font-family:var(--font-mono)}
+.filters{display:flex;flex-wrap:wrap;align-items:flex-end;gap:10px;margin-bottom:12px}
+.filters .field{flex:0 1 180px}
+.filter-count{margin-left:auto;font-size:12px;color:var(--muted);font-family:var(--font-mono);align-self:center}
+.table-wrap{overflow:auto;max-inline-size:100%;max-block-size:min(560px,72vh);border:1px solid var(--divider);border-radius:var(--radius-md);background:var(--nested);container-type:inline-size}
+table{width:100%;border-collapse:separate;border-spacing:0;font-size:13px}
+thead{position:sticky;inset-block-start:0;z-index:1;background:#161e2b}
+th,td{text-align:left;padding:9px 11px;border-bottom:1px solid var(--divider);vertical-align:top}
+th{color:var(--text-2);font-weight:600;font-size:12px;white-space:nowrap}
+tbody tr:last-child td{border-bottom:0}
+tbody tr:hover td{background:#151d29}
+td.num,th.num{text-align:right;font-family:var(--font-mono);font-variant-numeric:tabular-nums;white-space:nowrap}
+.mono{font-family:var(--font-mono);font-variant-numeric:tabular-nums}
+.subline{display:block;font-size:12px;color:var(--muted);margin-top:2px}
+.chip{display:inline-block;padding:2px 7px;border-radius:var(--radius-sm);border:1px solid var(--divider);background:#17202e;color:var(--text-2);font-family:var(--font-mono);font-size:11px;white-space:nowrap}
+.chip-ok{color:var(--ok);border-color:#1f4d3f}
+.chip-warn{color:var(--warn);border-color:#5b4214}
+.chip-err{color:var(--err);border-color:#64232c}
+.err-text{color:var(--err);font-size:12px;margin-top:4px;max-width:300px;word-break:break-word;font-family:var(--font-mono)}
+.ok-text{color:var(--ok)}
+.warn-text{color:var(--warn)}
+details.msg-detail{margin-top:5px}
+details.msg-detail summary{font-size:12px;color:var(--accent-hover);list-style:none;display:inline-flex;align-items:center;gap:4px;padding:2px 0}
+details.msg-detail summary::-webkit-details-marker{display:none}
+details.msg-detail summary::before{content:"+";font-family:var(--font-mono);font-weight:700}
+details.msg-detail[open] summary::before{content:"-"}
+.detail-grid{margin-top:6px;padding:8px 10px;border:1px solid var(--divider);border-radius:var(--radius-sm);background:var(--surface);display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:6px 12px;font-size:12px}
+.detail-item b{display:block;color:var(--muted);font-weight:500;font-size:11px}
+.detail-item span{font-family:var(--font-mono);color:var(--text)}
+.detail-err{grid-column:1 / -1;padding-top:6px;border-top:1px solid var(--divider);color:var(--err);font-family:var(--font-mono);word-break:break-word}
+.summary-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-top:18px}
+.summary-block{min-width:0}
+.summary-block.full{grid-column:1 / -1}
+.manage-grid{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(300px,1fr);gap:20px;align-items:start}
+.stack{display:flex;flex-direction:column;gap:20px;min-width:0}
+.group{border:1px solid var(--divider);border-radius:var(--radius-md);padding:14px;margin-bottom:12px;background:var(--nested)}
 .group:last-child{margin-bottom:0}
 .grouphead{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:10px}
-.grouphead b{font-size:15px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
-.name{color:var(--muted);font-size:13px}
-.badge{font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid var(--border);background:#1b2431;color:#9fb2c9;text-transform:lowercase}
-.grouphead button{margin-left:auto;padding:5px 10px;font-size:12px}
+.grouphead b{font-size:15px;font-family:var(--font-mono)}
+.grouphead .spacer{margin-left:auto}
 .keys{display:flex;flex-wrap:wrap;gap:8px}
-.key{display:inline-flex;align-items:center;gap:8px;padding:5px 6px 5px 10px;border:1px solid var(--border);border-radius:8px;background:#0f151e;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#c6d2e0}
-.key button{padding:3px 8px;font-size:11px;background:transparent;color:var(--muted);border-color:transparent}
-.key button:hover{background:#1e2937;border-color:var(--border);color:var(--text)}
-#result,#groupResult{white-space:pre-wrap;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#9fb2c9;margin:14px 0 0}
-#result:empty,#groupResult:empty{display:none}
-#usage .name{color:var(--muted);font-size:13px;margin:0}
-#usage table{width:100%;border-collapse:collapse;font-size:12px;margin:0 0 14px}
-#usage th,#usage td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--border);white-space:nowrap}
-#usage th{color:var(--muted);font-weight:500;text-transform:uppercase;letter-spacing:.05em;font-size:11px}
-#usage td.num{text-align:right;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
-#usage .err{color:#f97066}
-</style></head><body>
+.key{display:inline-flex;flex-wrap:wrap;align-items:center;gap:8px;padding:6px 8px 6px 10px;border:1px solid var(--divider);border-radius:var(--radius-sm);background:var(--surface);font-family:var(--font-mono);font-size:12px;color:var(--text)}
+.key .cd{color:var(--warn)}
+.feedback{white-space:pre-wrap;font-family:var(--font-mono);font-size:12px;color:var(--text-2);margin:12px 0 0;padding:10px 12px;border-radius:var(--radius-sm);border:1px solid var(--divider);background:var(--nested)}
+.feedback:empty{display:none}
+.feedback.is-err{color:var(--err);border-color:#64232c}
+.state-box{padding:18px;border:1px solid var(--divider);border-radius:var(--radius-md);background:var(--nested);color:var(--text-2);font-size:13px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}
+@container (width < 680px){
+  .log-table table,.log-table thead,.log-table tbody,.log-table tr,.log-table th,.log-table td{display:block}
+  .log-table thead{display:none}
+  .log-table tr{padding:10px 12px;border-bottom:1px solid var(--border)}
+  .log-table tr:last-child{border-bottom:0}
+  .log-table td{border-bottom:0;padding:4px 0;text-align:left;white-space:normal}
+  .log-table td::before{content:attr(data-label) ": ";color:var(--muted);font-weight:600;font-size:12px;font-family:var(--font-sans)}
+  .log-table td.num{text-align:left}
+}
+@media (max-width:860px){
+  .manage-grid,.summary-grid{grid-template-columns:1fr}
+  .summary-block.full{grid-column:auto}
+}
+@media (max-width:600px){
+  button,input,select{min-height:44px}
+  button.compact{min-height:40px;padding:6px 12px}
+  .filters .field{flex:1 1 140px}
+  .filter-count{margin-left:0;width:100%}
+}
+@media (prefers-reduced-motion:reduce){
+  *{transition:none !important;scroll-behavior:auto !important}
+}
+</style>
+</head>
+<body>
 <main>
-<header><h1>xingchi-gateway</h1><p class="sub">admin · manage upstream groups and API keys</p></header>
-<div class="card" id="login">
-<form id="loginForm" onsubmit="return false">
-<div class="field"><label for="token">Admin token</label>
-<input id="token" type="password" placeholder="Admin token" autocomplete="current-password"></div>
-<button id="loginBtn" class="primary" type="button">Sign in</button>
-</form></div>
-<div id="app" hidden>
-<div class="card"><h2>Create group</h2><form id="groupForm">
-<div class="field"><label for="gSlug">Slug</label>
-<input id="gSlug" name="slug" placeholder="gpt" pattern="[a-z0-9-]{1,32}" required></div>
-<div class="field"><label for="gName">Name</label>
-<input id="gName" name="name" placeholder="GPT Public" required></div>
-<div class="field"><label for="gProtocol">Protocol</label>
-<select id="gProtocol" name="protocol"><option>responses</option><option>messages</option><option>chat</option></select></div>
-<button class="primary" type="submit">Create</button></form><pre id="groupResult"></pre></div>
-<div class="card"><h2>Add key</h2><form id="keyForm">
-<div class="field"><label for="keySlug">Group</label>
-<select name="slug" id="keySlug" required></select></div>
-<div class="field"><label for="keySecret">Secret key</label>
-<input id="keySecret" name="secret" type="password" placeholder="Secret key" required autocomplete="off"></div>
-<div class="field"><label for="keyLabel">Label</label>
-<input id="keyLabel" name="label" placeholder="primary"></div>
-<div class="field"><label for="keyProtocol">Protocol</label>
-<select id="keyProtocol" name="protocol"><option value="">Auto-detect</option><option>responses</option><option>messages</option><option>chat</option></select></div>
-<button class="primary" type="submit">Add</button></form><pre id="result"></pre></div>
-<div class="card"><h2>Groups</h2><div id="groups"></div></div>
-<div class="card"><div class="grouphead" style="margin-bottom:14px"><h2 style="margin:0">Usage</h2><button id="refreshBtn" type="button">Refresh</button></div><div id="usage"></div></div>
-</div>
+  <header class="topbar">
+    <div class="brand">
+      <h1>xingchi-gateway</h1>
+      <p class="sub">Admin console for upstream key pools, request telemetry, and message breakdown</p>
+    </div>
+    <div class="topbar-actions" id="topActions" hidden>
+      <span class="state-tag" id="connState">Connected</span>
+      <button id="refreshBtn" type="button">Refresh</button>
+      <button id="logoutBtn" type="button">Sign out</button>
+    </div>
+  </header>
+
+  <section class="section login-wrap" id="login" aria-labelledby="loginHeading">
+    <div class="section-head">
+      <div>
+        <h2 id="loginHeading">Admin sign in</h2>
+        <p class="section-sub">Enter GATEWAY_ADMIN_TOKEN to inspect logs and manage key groups.</p>
+      </div>
+    </div>
+    <form id="loginForm" onsubmit="return false">
+      <div class="field">
+        <label for="token">Admin token</label>
+        <input id="token" type="password" placeholder="Paste GATEWAY_ADMIN_TOKEN" autocomplete="current-password">
+      </div>
+      <button id="loginBtn" class="primary" type="button">Sign in</button>
+    </form>
+    <div id="loginError" class="feedback is-err" role="alert"></div>
+  </section>
+
+  <div id="app" hidden>
+    <section class="section" aria-labelledby="usageHeading">
+      <div class="section-head">
+        <div>
+          <h2 id="usageHeading">Usage &amp; Request Log</h2>
+          <p class="section-sub">Live message counts, assistant turns, tool activity, cache hit ratio, and error reasons.</p>
+        </div>
+      </div>
+      <div id="usage"></div>
+    </section>
+
+    <div class="manage-grid">
+      <section class="section" aria-labelledby="groupsHeading">
+        <div class="section-head">
+          <div>
+            <h2 id="groupsHeading">Key Groups</h2>
+            <p class="section-sub">Route requests via /&lt;slug&gt;/v1 for round-robin failover and live key updates.</p>
+          </div>
+        </div>
+        <div id="groups"></div>
+      </section>
+
+      <div class="stack">
+        <section class="section" aria-labelledby="createGroupHeading">
+          <div class="section-head">
+            <h2 id="createGroupHeading">Create group</h2>
+          </div>
+          <form id="groupForm">
+            <div class="field">
+              <label for="gSlug">Slug</label>
+              <input id="gSlug" name="slug" placeholder="gpt1" pattern="[a-z0-9\-]{1,32}" required>
+            </div>
+            <div class="field">
+              <label for="gName">Name</label>
+              <input id="gName" name="name" placeholder="Primary GPT Pool" required>
+            </div>
+            <div class="field">
+              <label for="gProtocol">Protocol</label>
+              <select id="gProtocol" name="protocol">
+                <option>responses</option>
+                <option>messages</option>
+                <option>chat</option>
+              </select>
+            </div>
+            <button class="primary" type="submit">Create group</button>
+          </form>
+          <pre id="groupResult" class="feedback" role="status" aria-live="polite"></pre>
+        </section>
+
+        <section class="section" aria-labelledby="addKeyHeading">
+          <div class="section-head">
+            <h2 id="addKeyHeading">Add upstream key</h2>
+          </div>
+          <form id="keyForm">
+            <div class="field">
+              <label for="keySlug">Group</label>
+              <select name="slug" id="keySlug" required></select>
+            </div>
+            <div class="field">
+              <label for="keySecret">Secret key</label>
+              <input id="keySecret" name="secret" type="password" placeholder="sk-..." required autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="keyLabel">Label</label>
+              <input id="keyLabel" name="label" placeholder="primary">
+            </div>
+            <div class="field">
+              <label for="keyProtocol">Protocol</label>
+              <select id="keyProtocol" name="protocol">
+                <option value="">Auto-detect</option>
+                <option>responses</option>
+                <option>messages</option>
+                <option>chat</option>
+              </select>
+            </div>
+            <button class="primary" type="submit">Validate &amp; add</button>
+          </form>
+          <pre id="result" class="feedback" role="status" aria-live="polite"></pre>
+        </section>
+      </div>
+    </div>
+  </div>
 </main>
 <script>
-let token=sessionStorage.getItem("xingchiAdminToken")||"";
-const tokenInput=document.querySelector("#token");
-async function api(path,options={}){options.headers=Object.assign({"Authorization":"Bearer "+token,"Content-Type":"application/json"},options.headers||{});const r=await fetch(path,options);const b=await r.json();if(!r.ok)throw new Error(b.error&&b.error.message||"Request failed");return b}
-async function load(){const b=await api("/admin/api/groups");const groups=b.groups||[];const box=document.querySelector("#groups");box.textContent="";const select=document.querySelector("#keySlug");select.textContent="";
-groups.forEach(g=>{const o=document.createElement("option");o.value=g.slug;o.textContent=g.slug+" - "+g.name;select.append(o);const d=document.createElement("div");d.className="group";const head=document.createElement("div");head.className="grouphead";head.innerHTML="<b>"+esc(g.slug)+"</b><span class='name'>"+esc(g.name)+"</span><span class='badge'>"+esc(g.protocol)+"</span>";const rg=document.createElement("button");rg.textContent="Delete group";rg.className="danger";rg.onclick=()=>removeGroup(g.slug);head.append(rg);d.append(head);
-const keysBox=document.createElement("div");keysBox.className="keys";
-(g.keys||[]).forEach(k=>{const s=document.createElement("span");s.className="key";const cd=k.cooldown_remaining_s>0?" · cooldown "+k.cooldown_remaining_s+"s":"";s.append(document.createTextNode((k.label||k.id)+" · …"+k.last4+cd));if(k.cooldown_remaining_s>0){const rcb=document.createElement("button");rcb.textContent="Reset";rcb.onclick=()=>resetCooldown(g.slug,k.id);s.append(rcb)}const rb=document.createElement("button");rb.textContent="Remove";rb.onclick=()=>removeKey(g.slug,k.id);s.append(rb);keysBox.append(s)});if(!keysBox.childNodes.length){const empty=document.createElement("span");empty.className="name";empty.textContent="No keys yet.";keysBox.append(empty)}d.append(keysBox);box.append(d)});loadStats()}
-function esc(s){const e=document.createElement("span");e.textContent=s==null?"":String(s);return e.innerHTML}
-function cell(text,cls){const td=document.createElement("td");td.textContent=text==null?"":String(text);if(cls)td.className=cls;return td}
-function tableRow(cells){const tr=document.createElement("tr");cells.forEach(c=>tr.append(c));return tr}
-function statsTable(headers,rows,emptyText){const t=document.createElement("table");const head=document.createElement("tr");headers.forEach(h=>{const th=document.createElement("th");th.textContent=h;head.append(th)});t.append(head);if(!rows.length){const td=document.createElement("td");td.colSpan=headers.length;td.className="name";td.textContent=emptyText;const tr=document.createElement("tr");tr.append(td);t.append(tr)}rows.forEach(r=>t.append(tableRow(r)));return t}
-function tokenCell(v){return cell(v==null?"-":v,"num")}
-function cacheCell(c,p){if(!c)return cell("-","num");if(p>0)return cell(c+" ("+Math.round(c*100/p)+"%)","num");return cell(c,"num")}
-function statusCell(v){return cell(v==null?"-":v,"num"+(typeof v==="number"&&v>=400?" err":""))}
-function groupSummaryRows(groups){return Object.keys(groups||{}).sort().map(s=>{const g=groups[s];return [cell(s),cell(g.count,"num"),statusCell(g.errors),tokenCell(g.compacted||0),tokenCell(g.prompt_tokens),cacheCell(g.cached_tokens||0,g.prompt_tokens||0),tokenCell(g.completion_tokens)]})}
-async function loadStats(){const box=document.querySelector("#usage");box.textContent="";try{const b=await api("/admin/api/stats");if(b.enabled===false){const p=document.createElement("p");p.className="name";p.textContent="Usage stats are disabled (GATEWAY_STATS_FILE=off).";box.append(p);return}
-const lblToday=document.createElement("p");lblToday.className="sub";lblToday.textContent="Today (by group)";box.append(lblToday);
-box.append(statsTable(["Group","Requests","Errors","Folded","Input tokens","Cache","Output tokens"],groupSummaryRows(b.today&&b.today.groups),"No usage recorded today."));
-const lblWeek=document.createElement("p");lblWeek.className="sub";lblWeek.textContent="Last 7 days (by group)";box.append(lblWeek);
-box.append(statsTable(["Group","Requests","Errors","Folded","Input tokens","Cache","Output tokens"],groupSummaryRows(b.last_7_days&&b.last_7_days.groups),"No usage recorded in the last 7 days."));
-const weekModels=(b.last_7_days&&b.last_7_days.models)||{};const modelKeys=Object.keys(weekModels).sort();if(modelKeys.length){const lblM=document.createElement("p");lblM.className="sub";lblM.textContent="Last 7 days (by model)";box.append(lblM);const mRows=modelKeys.map(m=>{const g=weekModels[m];return [cell(m||"-"),cell(g.count,"num"),statusCell(g.errors),tokenCell(g.compacted||0),tokenCell(g.prompt_tokens),cacheCell(g.cached_tokens||0,g.prompt_tokens||0),tokenCell(g.completion_tokens)]});box.append(statsTable(["Model","Requests","Errors","Folded","Input tokens","Cache","Output tokens"],mRows,"No data yet."))}
-const label=document.createElement("p");label.className="sub";label.textContent="Last 10 requests";box.append(label);
-const recent=(b.recent||[]).slice(0,10).map(r=>[cell(r.ts),cell(r.group),cell(r.model),cell(r.compacted>0?r.compacted:"-","num"),tokenCell(r.prompt_tokens),cacheCell(r.cached_tokens||0,r.prompt_tokens||0),tokenCell(r.completion_tokens),statusCell(r.status),cell(r.duration_ms==null?"-":r.duration_ms+" ms","num")]);box.append(statsTable(["Time","Group","Model","Folded","In","Cache","Out","Status","Duration"],recent,"No records yet."))}catch(err){const p=document.createElement("p");p.className="name";p.textContent="Failed to load stats: "+err.message;box.append(p)}}
-async function resetCooldown(slug,id){try{await api("/admin/api/groups/"+encodeURIComponent(slug)+"/keys/"+encodeURIComponent(id)+"/reset-cooldown",{method:"POST"});load()}catch(err){alert(err.message)}}
-document.querySelector("#refreshBtn").onclick=()=>load();
-async function removeKey(slug,id){try{await api("/admin/api/groups/"+encodeURIComponent(slug)+"/keys/"+encodeURIComponent(id),{method:"DELETE"});load()}catch(err){alert(err.message)}}
-async function removeGroup(slug){try{await api("/admin/api/groups/"+encodeURIComponent(slug),{method:"DELETE"});load()}catch(err){alert(err.message)}}
-function showLogin(){sessionStorage.removeItem("xingchiAdminToken");token="";document.querySelector("#app").hidden=true;document.querySelector("#login").hidden=false}
-document.querySelector("#loginBtn").onclick=async()=>{token=tokenInput.value;sessionStorage.setItem("xingchiAdminToken",token);document.querySelector("#login").hidden=true;document.querySelector("#app").hidden=false;try{await load()}catch(e){showLogin();alert(e.message)}};
-document.querySelector("#groupForm").onsubmit=async e=>{e.preventDefault();const form=e.target;const btn=form.querySelector("button[type=submit]");const out=document.querySelector("#groupResult");const f=new FormData(form);btn.disabled=true;try{await api("/admin/api/groups",{method:"POST",body:JSON.stringify({slug:f.get("slug"),name:f.get("name"),protocol:f.get("protocol")})});out.textContent="Group "+f.get("slug")+" created.";form.reset();load()}catch(err){out.textContent=err.message}finally{btn.disabled=false}};
-document.querySelector("#keyForm").onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);try{const r=await api("/admin/api/groups/"+encodeURIComponent(f.get("slug"))+"/keys",{method:"POST",body:JSON.stringify({secret:f.get("secret"),label:f.get("label"),protocol:f.get("protocol")||undefined})});document.querySelector("#result").textContent=JSON.stringify(r,null,2);e.target.reset();load()}catch(err){document.querySelector("#result").textContent=err.message}};
-if(token){document.querySelector("#login").hidden=true;document.querySelector("#app").hidden=false;load().catch(e=>{showLogin();alert(e.message)})}
-</script></body></html>
+let token = sessionStorage.getItem("xingchiAdminToken") || "";
+let latestStats = null;
+let filterStatus = "all";
+let filterGroup = "all";
+
+const tokenInput = document.querySelector("#token");
+const loginError = document.querySelector("#loginError");
+const topActions = document.querySelector("#topActions");
+const connState = document.querySelector("#connState");
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text != null) node.textContent = String(text);
+  return node;
+}
+
+function fmtNum(v) {
+  return typeof v === "number" ? v.toLocaleString("en-US") : "-";
+}
+
+function fmtTime(iso) {
+  if (!iso) return { short: "-", full: "" };
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return { short: iso, full: iso };
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  const timeStr = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+  const dateStr = d.toLocaleDateString([], { month: "short", day: "2-digit" });
+  return { short: sameDay ? timeStr : dateStr + " " + timeStr, full: iso };
+}
+
+function cacheInfo(cached, prompt) {
+  const c = typeof cached === "number" ? cached : 0;
+  const p = typeof prompt === "number" ? prompt : 0;
+  if (!c) return { text: "-", pct: null, low: p >= 1000 };
+  if (p > 0) {
+    const pct = Math.round((c * 100) / p);
+    return { text: fmtNum(c) + " (" + pct + "%)", pct, low: pct < 55 };
+  }
+  return { text: fmtNum(c), pct: null, low: false };
+}
+
+async function api(path, options = {}) {
+  options.headers = Object.assign(
+    { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+    options.headers || {}
+  );
+  const r = await fetch(path, options);
+  const b = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const msg = (b.error && b.error.message) || ("HTTP " + r.status);
+    const err = new Error(msg);
+    err.status = r.status;
+    throw err;
+  }
+  return b;
+}
+
+function showStateBox(parent, message, actionLabel, onAction) {
+  const box = el("div", "state-box");
+  box.append(el("span", "", message));
+  if (actionLabel && onAction) {
+    const btn = el("button", "compact", actionLabel);
+    btn.type = "button";
+    btn.onclick = onAction;
+    box.append(btn);
+  }
+  parent.append(box);
+}
+
+function buildSummaryTable(ariaLabel, headers, rows, emptyText) {
+  const wrap = el("div", "table-wrap");
+  wrap.tabIndex = 0;
+  wrap.setAttribute("role", "region");
+  wrap.setAttribute("aria-label", ariaLabel);
+  const table = el("table");
+  const thead = el("thead");
+  const headRow = el("tr");
+  headers.forEach((h, idx) => {
+    const th = el("th", idx > 0 ? "num" : "", h);
+    headRow.append(th);
+  });
+  thead.append(headRow);
+  table.append(thead);
+  const tbody = el("tbody");
+  if (!rows.length) {
+    const tr = el("tr");
+    const td = el("td", "subline", emptyText);
+    td.colSpan = headers.length;
+    tr.append(td);
+    tbody.append(tr);
+  } else {
+    rows.forEach(cells => {
+      const tr = el("tr");
+      cells.forEach(c => tr.append(c));
+      tbody.append(tr);
+    });
+  }
+  table.append(tbody);
+  wrap.append(table);
+  return wrap;
+}
+
+function numTd(val, cls) {
+  return el("td", "num" + (cls ? " " + cls : ""), val == null ? "-" : fmtNum(val));
+}
+
+function cacheTd(cached, prompt) {
+  const info = cacheInfo(cached, prompt);
+  const td = el("td", "num");
+  const span = el("span", info.pct != null ? (info.low ? "warn-text" : "ok-text") : "", info.text);
+  td.append(span);
+  return td;
+}
+
+function summaryRows(mapObj) {
+  return Object.keys(mapObj || {}).sort().map(name => {
+    const g = mapObj[name];
+    return [
+      el("td", "mono", name || "-"),
+      numTd(g.count),
+      numTd(g.errors, g.errors > 0 ? "err-text" : ""),
+      numTd(g.compacted || 0),
+      numTd(g.prompt_tokens),
+      cacheTd(g.cached_tokens || 0, g.prompt_tokens || 0),
+      numTd(g.completion_tokens),
+    ];
+  });
+}
+
+function buildMessageCell(r) {
+  const td = el("td");
+  td.setAttribute("data-label", "Messages");
+  if (typeof r.input_items !== "number") {
+    td.append(el("span", "subline", "Legacy record (pre-detail log)"));
+    return td;
+  }
+  const turns = typeof r.assistant_turns === "number" ? r.assistant_turns : 0;
+  const highTurns = turns >= 75;
+  const turnChip = el(
+    "span",
+    "chip " + (highTurns ? "chip-warn" : ""),
+    turns + " turns" + (highTurns ? " (high)" : "")
+  );
+  td.append(turnChip);
+  const brief =
+    r.input_items + " items · " +
+    (r.user_msgs || 0) + "u / " +
+    (r.tool_calls || 0) + "tc / " +
+    (r.tool_outputs || 0) + "to";
+  td.append(el("span", "subline mono", brief));
+
+  const details = el("details", "msg-detail");
+  details.append(el("summary", "", "Inspect payload"));
+  const grid = el("div", "detail-grid");
+  const fields = [
+    ["Input items", fmtNum(r.input_items)],
+    ["User msgs", fmtNum(r.user_msgs || 0)],
+    ["Assistant turns", fmtNum(turns)],
+    ["Tool calls", fmtNum(r.tool_calls || 0)],
+    ["Tool outputs", fmtNum(r.tool_outputs || 0)],
+    ["Tool defs", fmtNum(r.tools_count || 0)],
+    ["Payload chars", fmtNum(r.msg_chars || 0)],
+    ["Compacted", fmtNum(r.compacted || 0)],
+    ["Route", r.route || "-"],
+    ["Key label", r.key_label || "-"],
+  ];
+  fields.forEach(([k, v]) => {
+    const item = el("div", "detail-item");
+    item.append(el("b", "", k), el("span", "", v));
+    grid.append(item);
+  });
+  if (r.error) {
+    grid.append(el("div", "detail-err", "Error: " + r.error));
+  }
+  details.append(grid);
+  td.append(details);
+  return td;
+}
+
+function renderRecentLog(container, records) {
+  const groups = Array.from(new Set(records.map(r => r.group || "default"))).sort();
+  const bar = el("div", "filters");
+
+  const statusField = el("div", "field");
+  statusField.append(el("label", "", "Status filter"));
+  const statusSel = el("select");
+  statusSel.setAttribute("aria-label", "Filter recent requests by status");
+  [
+    ["all", "All statuses"],
+    ["errors", "Errors only (4xx/5xx)"],
+    ["ok", "200 OK only"],
+  ].forEach(([val, lbl]) => {
+    const o = el("option", "", lbl);
+    o.value = val;
+    if (filterStatus === val) o.selected = true;
+    statusSel.append(o);
+  });
+  statusSel.onchange = () => {
+    filterStatus = statusSel.value;
+    renderUsage(latestStats);
+  };
+  statusField.append(statusSel);
+  bar.append(statusField);
+
+  const grpField = el("div", "field");
+  grpField.append(el("label", "", "Group filter"));
+  const grpSel = el("select");
+  grpSel.setAttribute("aria-label", "Filter recent requests by group");
+  const allOpt = el("option", "", "All groups");
+  allOpt.value = "all";
+  if (filterGroup === "all") allOpt.selected = true;
+  grpSel.append(allOpt);
+  groups.forEach(g => {
+    const o = el("option", "", g);
+    o.value = g;
+    if (filterGroup === g) o.selected = true;
+    grpSel.append(o);
+  });
+  grpSel.onchange = () => {
+    filterGroup = grpSel.value;
+    renderUsage(latestStats);
+  };
+  grpField.append(grpSel);
+  bar.append(grpField);
+
+  const filtered = records.filter(r => {
+    const st = typeof r.status === "number" ? r.status : 0;
+    if (filterStatus === "errors" && st < 400 && !r.error) return false;
+    if (filterStatus === "ok" && (st >= 400 || st === 0)) return false;
+    if (filterGroup !== "all" && (r.group || "default") !== filterGroup) return false;
+    return true;
+  });
+
+  bar.append(el("span", "filter-count", "Showing " + filtered.length + " of " + records.length + " recent requests"));
+  container.append(bar);
+
+  const wrap = el("div", "table-wrap log-table");
+  wrap.tabIndex = 0;
+  wrap.setAttribute("role", "region");
+  wrap.setAttribute("aria-label", "Recent requests detailed message log");
+  const table = el("table");
+  const thead = el("thead");
+  const headRow = el("tr");
+  ["Time", "Session", "Group / Model", "Messages", "Tokens & Cache", "Status"].forEach(h => {
+    headRow.append(el("th", "", h));
+  });
+  thead.append(headRow);
+  table.append(thead);
+  const tbody = el("tbody");
+
+  if (!filtered.length) {
+    const tr = el("tr");
+    const td = el(
+      "td",
+      "subline",
+      records.length
+        ? "No requests match the current filter. Reset Status or Group filter to see all entries."
+        : "No requests recorded yet. Send a chat or responses request through the gateway to populate this log."
+    );
+    td.colSpan = 6;
+    tr.append(td);
+    tbody.append(tr);
+  } else {
+    filtered.forEach(r => {
+      const tr = el("tr");
+
+      const t = fmtTime(r.ts);
+      const tdTime = el("td", "mono", t.short);
+      tdTime.title = t.full;
+      tdTime.setAttribute("data-label", "Time");
+      tdTime.append(el("span", "subline", r.duration_ms == null ? "-" : fmtNum(r.duration_ms) + " ms"));
+      tr.append(tdTime);
+
+      const tdSess = el("td");
+      tdSess.setAttribute("data-label", "Session");
+      tdSess.append(el("span", "chip", r.session_tag || "no-key"));
+      const modeTag = (r.endpoint || "chat") + (r.stream ? " · sse" : " · json");
+      tdSess.append(el("span", "subline mono", modeTag));
+      tr.append(tdSess);
+
+      const tdModel = el("td");
+      tdModel.setAttribute("data-label", "Group / Model");
+      tdModel.append(el("span", "mono", r.model || "-"));
+      const grpMeta = (r.group || "default") + (r.key_label ? " (" + r.key_label + ")" : "");
+      tdModel.append(el("span", "subline mono", grpMeta));
+      tr.append(tdModel);
+
+      tr.append(buildMessageCell(r));
+
+      const tdTok = el("td", "mono");
+      tdTok.setAttribute("data-label", "Tokens & Cache");
+      const inOut = "in " + fmtNum(r.prompt_tokens) + " / out " + fmtNum(r.completion_tokens);
+      tdTok.append(el("span", "", inOut));
+      const cInfo = cacheInfo(r.cached_tokens, r.prompt_tokens);
+      const cLine = el("span", "subline " + (cInfo.pct != null ? (cInfo.low ? "warn-text" : "ok-text") : ""), "Cache: " + cInfo.text + (cInfo.pct != null && cInfo.low ? " LOW" : ""));
+      tdTok.append(cLine);
+      tr.append(tdTok);
+
+      const tdSt = el("td");
+      tdSt.setAttribute("data-label", "Status");
+      const st = r.status;
+      const isErr = (typeof st === "number" && st >= 400) || Boolean(r.error);
+      const stChip = el(
+        "span",
+        "chip " + (isErr ? "chip-err" : "chip-ok"),
+        st == null ? "ERR" : String(st) + (isErr ? " FAIL" : " OK")
+      );
+      tdSt.append(stChip);
+      if (r.error) {
+        tdSt.append(el("div", "err-text", r.error));
+      }
+      tr.append(tdSt);
+
+      tbody.append(tr);
+    });
+  }
+  table.append(tbody);
+  wrap.append(table);
+  container.append(wrap);
+}
+
+function renderUsage(b) {
+  const box = document.querySelector("#usage");
+  box.textContent = "";
+  if (!b) return;
+  if (b.enabled === false) {
+    showStateBox(box, "Usage stats are disabled (GATEWAY_STATS_FILE=off). Enable stats in .env to see request logs.");
+    return;
+  }
+
+  const todayGroups = (b.today && b.today.groups) || {};
+  let tReq = 0, tErr = 0, tPrompt = 0, tCached = 0, tComp = 0;
+  Object.values(todayGroups).forEach(g => {
+    tReq += g.count || 0;
+    tErr += g.errors || 0;
+    tPrompt += g.prompt_tokens || 0;
+    tCached += g.cached_tokens || 0;
+    tComp += g.completion_tokens || 0;
+  });
+
+  const strip = el("div", "strip");
+  const m1 = el("div", "metric");
+  m1.append(el("div", "metric-label", "Today requests"), el("div", "metric-val", fmtNum(tReq)), el("div", "metric-note", tErr + " errors"));
+  const m2 = el("div", "metric");
+  const cToday = cacheInfo(tCached, tPrompt);
+  const cLabel = cToday.pct == null ? "-" : cToday.pct + "%";
+  const cNote = cToday.pct == null ? "No cached reads yet" : (cToday.low ? "Below 55% threshold" : "Healthy (>=55%)");
+  const m2Val = el("div", "metric-val " + (cToday.pct == null ? "" : (cToday.low ? "warn-text" : "ok-text")), cLabel);
+  m2.append(el("div", "metric-label", "Today cache hit"), m2Val, el("div", "metric-note", cNote));
+  const m3 = el("div", "metric");
+  m3.append(el("div", "metric-label", "Today input tokens"), el("div", "metric-val", fmtNum(tPrompt)), el("div", "metric-note", fmtNum(tCached) + " cached"));
+  const m4 = el("div", "metric");
+  m4.append(el("div", "metric-label", "Today output tokens"), el("div", "metric-val", fmtNum(tComp)), el("div", "metric-note", "All groups"));
+  strip.append(m1, m2, m3, m4);
+  box.append(strip);
+
+  renderRecentLog(box, Array.isArray(b.recent) ? b.recent : []);
+
+  const grid = el("div", "summary-grid");
+
+  const todayBlk = el("div", "summary-block");
+  todayBlk.append(el("h3", "", "Today (by group)"));
+  todayBlk.append(
+    buildSummaryTable(
+      "Today usage by group",
+      ["Group", "Req", "Err", "Folded", "In", "Cache", "Out"],
+      summaryRows(todayGroups),
+      "No usage recorded today."
+    )
+  );
+  grid.append(todayBlk);
+
+  const weekBlk = el("div", "summary-block");
+  weekBlk.append(el("h3", "", "Last 7 days (by group)"));
+  weekBlk.append(
+    buildSummaryTable(
+      "Last 7 days usage by group",
+      ["Group", "Req", "Err", "Folded", "In", "Cache", "Out"],
+      summaryRows(b.last_7_days && b.last_7_days.groups),
+      "No usage recorded in the last 7 days."
+    )
+  );
+  grid.append(weekBlk);
+
+  const weekModels = (b.last_7_days && b.last_7_days.models) || {};
+  if (Object.keys(weekModels).length) {
+    const modelBlk = el("div", "summary-block full");
+    modelBlk.append(el("h3", "", "Last 7 days (by model)"));
+    modelBlk.append(
+      buildSummaryTable(
+        "Last 7 days usage by model",
+        ["Model", "Req", "Err", "Folded", "In", "Cache", "Out"],
+        summaryRows(weekModels),
+        "No model usage recorded."
+      )
+    );
+    grid.append(modelBlk);
+  }
+  box.append(grid);
+}
+
+async function loadStats() {
+  const box = document.querySelector("#usage");
+  box.textContent = "";
+  showStateBox(box, "Loading usage telemetry and recent message logs...");
+  try {
+    latestStats = await api("/admin/api/stats");
+    renderUsage(latestStats);
+  } catch (err) {
+    box.textContent = "";
+    showStateBox(box, "Failed to load stats: " + err.message, "Retry", loadStats);
+  }
+}
+
+async function load() {
+  const groupsBox = document.querySelector("#groups");
+  groupsBox.textContent = "";
+  showStateBox(groupsBox, "Loading configured key groups...");
+  connState.textContent = "Syncing...";
+
+  const b = await api("/admin/api/groups");
+  const groups = b.groups || [];
+  groupsBox.textContent = "";
+  const select = document.querySelector("#keySlug");
+  select.textContent = "";
+
+  if (!groups.length) {
+    showStateBox(groupsBox, "No key groups configured yet. Create a group on the right to enable /<slug>/v1 failover pools.");
+  }
+
+  groups.forEach(g => {
+    const o = el("option", "", g.slug + " - " + g.name);
+    o.value = g.slug;
+    select.append(o);
+
+    const card = el("div", "group");
+    const head = el("div", "grouphead");
+    head.append(el("b", "", g.slug), el("span", "subline", g.name), el("span", "chip", g.protocol));
+    const rg = el("button", "danger compact spacer", "Delete group");
+    rg.type = "button";
+    rg.onclick = () => removeGroup(g.slug);
+    head.append(rg);
+    card.append(head);
+
+    const keysBox = el("div", "keys");
+    (g.keys || []).forEach(k => {
+      const chip = el("span", "key");
+      chip.append(document.createTextNode((k.label || k.id) + " · ..." + k.last4));
+      if (k.cooldown_remaining_s > 0) {
+        chip.append(el("span", "cd", "cooldown " + k.cooldown_remaining_s + "s"));
+        const rcb = el("button", "compact", "Reset");
+        rcb.type = "button";
+        rcb.onclick = () => resetCooldown(g.slug, k.id);
+        chip.append(rcb);
+      }
+      const rb = el("button", "compact", "Remove");
+      rb.type = "button";
+      rb.onclick = () => removeKey(g.slug, k.id);
+      chip.append(rb);
+      keysBox.append(chip);
+    });
+    if (!keysBox.childNodes.length) {
+      keysBox.append(el("span", "subline", "No keys in this group yet. Add an upstream key using the form."));
+    }
+    card.append(keysBox);
+    groupsBox.append(card);
+  });
+
+  connState.textContent = "Connected · " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+  await loadStats();
+}
+
+async function resetCooldown(slug, id) {
+  try {
+    await api("/admin/api/groups/" + encodeURIComponent(slug) + "/keys/" + encodeURIComponent(id) + "/reset-cooldown", { method: "POST" });
+    load();
+  } catch (err) {
+    document.querySelector("#result").textContent = "Reset cooldown failed: " + err.message;
+  }
+}
+
+async function removeKey(slug, id) {
+  try {
+    await api("/admin/api/groups/" + encodeURIComponent(slug) + "/keys/" + encodeURIComponent(id), { method: "DELETE" });
+    load();
+  } catch (err) {
+    document.querySelector("#result").textContent = "Remove key failed: " + err.message;
+  }
+}
+
+async function removeGroup(slug) {
+  try {
+    await api("/admin/api/groups/" + encodeURIComponent(slug), { method: "DELETE" });
+    load();
+  } catch (err) {
+    document.querySelector("#groupResult").textContent = "Delete group failed: " + err.message;
+  }
+}
+
+function showLogin(errorMsg) {
+  sessionStorage.removeItem("xingchiAdminToken");
+  token = "";
+  tokenInput.value = "";
+  document.querySelector("#app").hidden = true;
+  topActions.hidden = true;
+  document.querySelector("#login").hidden = false;
+  loginError.textContent = errorMsg || "";
+}
+
+document.querySelector("#refreshBtn").onclick = () => load();
+document.querySelector("#logoutBtn").onclick = () => showLogin("");
+
+async function handleSignIn() {
+  loginError.textContent = "";
+  token = tokenInput.value.trim();
+  if (!token) {
+    loginError.textContent = "Admin token is required.";
+    tokenInput.focus();
+    return;
+  }
+  sessionStorage.setItem("xingchiAdminToken", token);
+  document.querySelector("#login").hidden = true;
+  document.querySelector("#app").hidden = false;
+  topActions.hidden = false;
+  try {
+    await load();
+  } catch (e) {
+    showLogin("Sign in failed: " + e.message);
+  }
+}
+
+document.querySelector("#loginBtn").onclick = handleSignIn;
+document.querySelector("#loginForm").onsubmit = e => { e.preventDefault(); handleSignIn(); };
+
+document.querySelector("#groupForm").onsubmit = async e => {
+  e.preventDefault();
+  const form = e.target;
+  const btn = form.querySelector("button[type=submit]");
+  const out = document.querySelector("#groupResult");
+  const f = new FormData(form);
+  btn.disabled = true;
+  out.classList.remove("is-err");
+  out.textContent = "Creating group...";
+  try {
+    await api("/admin/api/groups", {
+      method: "POST",
+      body: JSON.stringify({ slug: f.get("slug"), name: f.get("name"), protocol: f.get("protocol") }),
+    });
+    out.textContent = "Group " + f.get("slug") + " created.";
+    form.reset();
+    await load();
+  } catch (err) {
+    out.classList.add("is-err");
+    out.textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+document.querySelector("#keyForm").onsubmit = async e => {
+  e.preventDefault();
+  const form = e.target;
+  const btn = form.querySelector("button[type=submit]");
+  const out = document.querySelector("#result");
+  const f = new FormData(form);
+  btn.disabled = true;
+  out.classList.remove("is-err");
+  out.textContent = "Validating key against upstream...";
+  try {
+    const r = await api("/admin/api/groups/" + encodeURIComponent(f.get("slug")) + "/keys", {
+      method: "POST",
+      body: JSON.stringify({
+        secret: f.get("secret"),
+        label: f.get("label"),
+        protocol: f.get("protocol") || undefined,
+      }),
+    });
+    out.textContent = JSON.stringify(r, null, 2);
+    form.reset();
+    await load();
+  } catch (err) {
+    out.classList.add("is-err");
+    out.textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+if (token) {
+  document.querySelector("#login").hidden = true;
+  document.querySelector("#app").hidden = false;
+  topActions.hidden = false;
+  load().catch(e => showLogin("Session expired or invalid token: " + e.message));
+}
+</script>
+</body>
+</html>
