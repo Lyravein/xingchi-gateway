@@ -1,8 +1,9 @@
-"""Tes kompakasi input untuk menembus batas pesan upstream."""
+"""Tests for optional input compaction and tool-output pruning."""
 
 import io
 import json
 import threading
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
@@ -80,6 +81,13 @@ def _build_responses_items(count: int) -> list[dict]:
 
 
 class CompactionTests(GatewayTestCase):
+    def _with_fold_mode(self):
+        return patch.object(
+            self.gateway_server,
+            "gateway_config",
+            replace(self.gateway_server.gateway_config, input_compact_mode="fold"),
+        )
+
     def test_36_chat_120_messages_compacted_preserving_context_and_tool_pairs(self):
         messages = _build_chat_history(30)  # 1 system + 30*4 = 121 messages
         self.upstream.fixture["responses_payload"] = {
@@ -87,9 +95,10 @@ class CompactionTests(GatewayTestCase):
             "output": [],
             "usage": {},
         }
-        status, _, _ = self.post_chat(
-            {"model": "gpt-6.1-sol", "messages": messages}
-        )
+        with self._with_fold_mode():
+            status, _, _ = self.post_chat(
+                {"model": "gpt-6.1-sol", "messages": messages}
+            )
         self.assertEqual(status, 200)
 
         sent = json.loads(self.upstream.requests[-1]["body"].decode("utf-8"))
@@ -115,15 +124,16 @@ class CompactionTests(GatewayTestCase):
             "output": [],
             "usage": {},
         }
-        status, _, _ = self.request(
-            "POST",
-            "/v1/responses",
-            {
-                "model": "gpt-6.1-sol",
-                "input": items,
-                "tools": [{"type": "function", "name": "ls"}],
-            },
-        )
+        with self._with_fold_mode():
+            status, _, _ = self.request(
+                "POST",
+                "/v1/responses",
+                {
+                    "model": "gpt-6.1-sol",
+                    "input": items,
+                    "tools": [{"type": "function", "name": "ls"}],
+                },
+            )
         self.assertEqual(status, 200)
         sent = json.loads(self.upstream.requests[-1]["body"].decode("utf-8"))
         self.assertLessEqual(len(sent["input"]), 90)
@@ -201,6 +211,7 @@ class CompactionTests(GatewayTestCase):
             gateway_api_key=GATEWAY_KEY,
             keys_file=self.keys_path,
             max_input_items=90,
+            input_compact_mode="fold",
         )
         server = create_server(config, port=0)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -321,6 +332,7 @@ class CompactionTests(GatewayTestCase):
             gateway_api_key=GATEWAY_KEY,
             keys_file=self.keys_path,
             max_input_items=90,
+            input_compact_mode="fold",
         )
         server = create_server(config, port=0)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -413,7 +425,7 @@ class CompactionTests(GatewayTestCase):
             }
         ]
         buf = io.StringIO()
-        with patch("sys.stderr", buf):
+        with self._with_fold_mode(), patch("sys.stderr", buf):
             status, _, _ = self.post_chat(
                 {
                     "model": "gpt-6.1-sol",
@@ -677,3 +689,19 @@ class CompactionTests(GatewayTestCase):
         self.assertGreater(c6, 0)
         self.assertEqual(c6, c7)
         self.assertEqual(p6, p7[: len(p6)])
+
+    def test_89_default_compaction_mode_is_off(self):
+        cfg = create_config(api_key=UPSTREAM_KEY, keys_file=self.keys_path)
+        self.assertEqual(cfg.input_compact_mode, "off")
+        messages = _build_chat_history(30)  # 120 translated items
+        self.upstream.fixture["responses_payload"] = {
+            "id": "resp_unmodified",
+            "output": [],
+            "usage": {},
+        }
+        status, _, _ = self.post_chat(
+            {"model": "gpt-6.1-sol", "messages": messages}
+        )
+        self.assertEqual(status, 200)
+        sent = json.loads(self.upstream.requests[-1]["body"].decode("utf-8"))
+        self.assertEqual(len(sent["input"]), 120)

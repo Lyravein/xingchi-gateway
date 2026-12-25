@@ -13,8 +13,7 @@ flowchart LR
   Client["OpenAI / Coding Client"] --> Server["server.py (Auth & Routing)"]
   Server --> Limit["ratelimit.py (RPM, Concurrency & 429 Circuit)"]
   Limit --> Translate["translate.py (Chat <-> Responses)"]
-  Translate --> Compact["compaction.py & pruning.py (Smart Folding + Auto-Prune)"]
-  Compact --> Proxy["proxy.py & stream_proxy.py (Failover, Keepalive, Retry)"]
+  Translate --> Proxy["proxy.py & stream_proxy.py (Failover, Keepalive, Retry)"]
   Proxy --> Pool["upstream.py (HTTP/HTTPS Keep-Alive Pool)"]
   Pool --> Upstream["api.xingchiapi.com /v1/responses"]
   Server -.-> Admin["admin.py + admin.html (Keys & Usage UI)"]
@@ -25,12 +24,11 @@ flowchart LR
 
 - **Zero dependencies**: Runs on Python 3 standard library only (`python3 gateway.py`).
 - **Chat Completions <-> Responses translation**: Supports streaming SSE, `tools`, `tool_choice` (string or object), `image_url`, `reasoning_effort`, `response_format`, and `usage` mapping.
-- **100-message session limit bypass (Smart Folding)**: Proactively folds older agent history into a structured transcript message (`GATEWAY_MAX_INPUT_ITEMS=90`), caps transcript size (`GATEWAY_COMPACT_MAX_CHARS=60000`), and retries 1x reactively if upstream returns `session_turn_limit_exceeded`.
 - **Tool-calling hardening**: Sanitizes orphan `function_call_output` / dangling `function_call` pairs, recovers streaming tool arguments from `.done` events, and preserves `finish_reason: "tool_calls"` on early stream termination.
 - **Multi-key groups, failover & rate limiting**: Round-robin key pools per route slug (`/slug/v1/...`) with automatic failover and cooldown on `429`/`401` (`403` passed through as-is), upstream `429` circuit breaker (works for both single `env` keys and multi-key groups, with `Retry-After` and automatic escalation on account suspension), plus optional inbound RPM/burst and concurrency caps.
 - **Upstream connection pooling**: Thread-safe stdlib HTTP/HTTPS keep-alive pool with automatic stale-socket retry (falls back to `urllib` when an HTTP/HTTPS proxy is configured).
 - **Streaming resilience**: Emits an initial readiness chunk on `response.created`/`in_progress`, sends periodic `: keepalive` SSE comments during long reasoning pauses, recovers text/tool arguments from `.done` and `response.completed`, retries once on instant `502`/`503`/`504` drops and pre-content `response.failed` errors, and avoids faking `finish_reason: "stop"` on truncated streams.
-- **Observability**: Per-request JSONL usage stats (`stats.jsonl` with 5 MB rotation and `cached_tokens` tracking), `/admin` Usage dashboard, stderr diagnostic logs (`COMPACT`, `PRUNE`, `RETRY`, `FAILOVER`, `STREAM_RETRY`, `STREAM_FINISH`, `STREAM_INCOMPLETE`), and opt-in `0600` debug body dumps.
+- **Observability**: Per-request JSONL usage stats (`stats.jsonl` with 5 MB rotation and `cached_tokens` tracking), `/admin` Usage dashboard, stderr diagnostic logs (`RETRY`, `FAILOVER`, `RATE_LIMIT`, `CONCURRENCY_LIMIT`, `CIRCUIT_OPEN`, `STREAM_RETRY`, `STREAM_FINISH`, `STREAM_INCOMPLETE`), and opt-in `0600` debug body dumps.
 
 ## Quick Start
 
@@ -106,13 +104,13 @@ All settings are read from environment variables (or `.env` in the working direc
 | `GATEWAY_API_KEY` | `""` | Optional Bearer token required for inference and `/models` routes |
 | `GATEWAY_KEYS_FILE` | `keys.json` | Path to multi-key JSON store (`0600` permissions) |
 | `GATEWAY_ADMIN_TOKEN` | `""` | Bearer token enabling `/admin` and `/admin/api/*` |
-| `GATEWAY_INPUT_COMPACT_MODE` | `fold` | Compaction strategy: `fold` (Smart Folding), `drop` (sliding window), or `off` |
-| `GATEWAY_MAX_INPUT_ITEMS` | `90` | Proactive item threshold for agent requests (`0` disables proactive compaction) |
-| `GATEWAY_COMPACT_TOOL_MAX_CHARS` | `4000` | Middle-truncation limit per old tool output in folded history (`0` disables) |
-| `GATEWAY_COMPACT_MAX_CHARS` | `60000` | Total character budget for the folded transcript (`0` disables) |
-| `GATEWAY_PRUNE_TRIGGER_CHARS` | `480000` | Total input character threshold (~120k tokens) before auto-pruning activates (`0` disables threshold) |
-| `GATEWAY_PRUNE_PROTECT_CHARS` | `160000` | Recent tool-output character budget kept intact when auto-pruning triggers (`0` disables pruning) |
-| `GATEWAY_PRUNE_MIN_RECLAIM_CHARS` | `40000` | Minimum characters saved before bucket-aligned pruning triggers |
+| `GATEWAY_INPUT_COMPACT_MODE` | `off` | Optional local context compaction mode: `off` (default, keeps prompt cache intact), `fold`, or `drop` |
+| `GATEWAY_MAX_INPUT_ITEMS` | `90` | Item threshold when local compaction is enabled (`0` disables) |
+| `GATEWAY_COMPACT_TOOL_MAX_CHARS` | `4000` | Middle-truncation limit per tool output when `fold` mode is enabled (`0` disables) |
+| `GATEWAY_COMPACT_MAX_CHARS` | `60000` | Character budget for folded summaries when `fold` mode is enabled (`0` disables) |
+| `GATEWAY_PRUNE_TRIGGER_CHARS` | `480000` | Input character threshold for optional tool-output pruning when compaction is enabled (`0` disables) |
+| `GATEWAY_PRUNE_PROTECT_CHARS` | `160000` | Recent tool-output character budget preserved when pruning is active (`0` disables) |
+| `GATEWAY_PRUNE_MIN_RECLAIM_CHARS` | `40000` | Minimum characters saved before pruning triggers |
 | `GATEWAY_PROMPT_CACHE_KEY` | `true` | Send deterministic per-session `prompt_cache_key` and `session_id` header (`off` or `false` disables) |
 | `GATEWAY_MAX_REQUEST_BODY` | `16777216` | Maximum inbound request body size in bytes (16 MB; returns `413` if exceeded) |
 | `GATEWAY_KEY_COOLDOWN_SECONDS` | `60` | Base cooldown in seconds when a group key hits `429` (`401` uses at least `300s`) |
@@ -135,14 +133,10 @@ When a group has multiple keys:
 - `403` responses are forwarded directly to the client without marking keys unhealthy or triggering failover.
 - Cooldowns can be cleared immediately via **Reset** in `/admin`.
 
-## Long Sessions & Tool Calling Reliability
+## Tool Calling Reliability & Prompt Caching
 
-Upstream rejects sessions with `400` (`session_turn_limit_exceeded`) once they exceed its turn/message cap (typically 100 items):
-
-- **Agent-only proactive compaction**: When a request includes `tools` or `function_call` items and exceeds `GATEWAY_MAX_INPUT_ITEMS` (`90`), older items are folded per bucket (~30 items per step) into append-only summary blocks (up to 3 blocks before coalescing) so earlier blocks stay byte-identical for prompt-cache stability while keeping recent turns and `function_call`/`function_call_output` pairs intact.
-- **Plain chat preservation**: Conversations without tools are sent unmodified and only trigger a 1x reactive retry if upstream returns `session_turn_limit_exceeded`.
-- **Character budget (`GATEWAY_COMPACT_MAX_CHARS`)**: If a folded transcript grows past 60k characters in 200-400+ message sessions, oldest tool outputs are summarized to 1-line placeholders first so early user and assistant messages stay intact.
 - **Tool-call integrity**: Orphan `function_call_output` items are converted to safe `user` notes, dangling `function_call` items receive a synthetic output, streaming tool arguments are recovered from `.done` / `output_item.done` / `response.completed` events without duplication, and `finish_reason: "tool_calls"` is preserved on early stream termination.
+- **Prompt-cache affinity**: By default, `xingchi-gateway` sends a deterministic per-session `prompt_cache_key` and `session_id` header while leaving conversation history unmodified (`GATEWAY_INPUT_COMPACT_MODE=off`) so upstream prompt caching stays high. Use your client's native `/compact` or start a fresh session when conversations grow long.
 
 ## Using with 9Router / OmniRoute
 
