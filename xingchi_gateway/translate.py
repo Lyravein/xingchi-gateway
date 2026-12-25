@@ -7,6 +7,7 @@ Performs no I/O, reads no env vars, and touches no sockets.
 from __future__ import annotations
 
 import hashlib
+import uuid
 
 from .config import DEFAULT_MODEL
 from .stream_translate import (
@@ -316,18 +317,25 @@ def sanitize_tool_pairs(items: list) -> list:
 def derive_prompt_cache_key(
     model: str, instructions: str, input_items: list
 ) -> str:
-    """Derive a deterministic per-session prompt_cache_key for stable upstream caching."""
-    first_user = ""
+    """Derive a deterministic UUID prompt_cache_key from full turn-0 context."""
+    hasher = hashlib.sha256()
+    hasher.update(model.encode("utf-8", "replace"))
+    hasher.update(b"\x00")
+    hasher.update(instructions.encode("utf-8", "replace"))
     if isinstance(input_items, list):
         for item in input_items:
-            if isinstance(item, dict) and item.get("role") == "user":
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("type")
+            role = item.get("role")
+            if role == "assistant" or item_type in ("function_call", "function_call_output"):
+                break
+            if role == "user":
                 text = extract_text(item.get("content", "")).strip()
                 if text and not text.startswith("[Earlier conversation history"):
-                    first_user = text[:512]
-                    break
-    seed = f"{model}\n{instructions[:512]}\n{first_user}".encode("utf-8", "replace")
-    digest = hashlib.sha256(seed).hexdigest()[:24]
-    return f"xc_{digest}"
+                    hasher.update(b"\x00")
+                    hasher.update(text.encode("utf-8", "replace"))
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"session:{hasher.hexdigest()}"))
 
 
 def translate_chat_request(body: dict) -> dict:

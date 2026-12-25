@@ -286,11 +286,13 @@ class ProxyMixin(TraceMixin, StreamMixin):
             upstream_body = raw_fallback
 
         cache_key_val = compacted.get("prompt_cache_key")
-        session_id = (
-            str(uuid.uuid5(uuid.NAMESPACE_URL, f"xingchi-gateway:{cache_key_val.strip()}"))
-            if isinstance(cache_key_val, str) and cache_key_val.strip()
-            else None
-        )
+        session_id = None
+        if isinstance(cache_key_val, str) and cache_key_val.strip():
+            ck = cache_key_val.strip()
+            try:
+                session_id = str(uuid.UUID(ck))
+            except ValueError:
+                session_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"session:{ck}"))
         self._last_upstream_body = upstream_body
         self._last_session_id = session_id
         self.capture_request_meta(trace, compacted, chat_body=chat_body, session_id=session_id)

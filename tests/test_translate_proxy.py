@@ -683,6 +683,7 @@ class TranslateProxyTests(GatewayTestCase):
             self.stop_admin_server(server, thread)
 
     def test_63_prompt_cache_key_deterministic_and_explicit_override(self):
+        import uuid
         from xingchi_gateway.translate import translate_chat_request
 
         req_turn_1 = {
@@ -703,7 +704,7 @@ class TranslateProxyTests(GatewayTestCase):
         }
         t1 = translate_chat_request(req_turn_1)
         t2 = translate_chat_request(req_turn_2)
-        self.assertTrue(t1["prompt_cache_key"].startswith("xc_"))
+        uuid.UUID(t1["prompt_cache_key"])
         self.assertEqual(t1["prompt_cache_key"], t2["prompt_cache_key"])
 
         t_explicit = translate_chat_request(
@@ -773,8 +774,9 @@ class TranslateProxyTests(GatewayTestCase):
         self.assertEqual(st2, 200)
         sent2 = json.loads(self.upstream.requests[-1]["body"].decode("utf-8"))
 
+        import uuid
         self.assertIn("prompt_cache_key", sent1)
-        self.assertTrue(sent1["prompt_cache_key"].startswith("xc_"))
+        uuid.UUID(sent1["prompt_cache_key"])
         self.assertEqual(sent1["prompt_cache_key"], sent2["prompt_cache_key"])
 
     def test_77_usage_forwards_cached_and_reasoning_details(self):
@@ -852,4 +854,63 @@ class TranslateProxyTests(GatewayTestCase):
         self.assertIn("session_id", h1)
         uuid.UUID(h1["session_id"])
         self.assertEqual(h1["session_id"], h2["session_id"])
+        self.assertNotEqual(h1["session_id"], h3["session_id"])
+
+    def test_92_prompt_cache_key_distinguishes_sessions_sharing_long_prefix(self):
+        import uuid
+
+        self.upstream.fixture["responses_payload"] = {
+            "id": "resp_long",
+            "model": "gpt-6.1-sol",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+            "usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
+        }
+        shared_prefix = "<environment>" + ("x" * 2000) + "</environment>\n"
+
+        st1, _, _ = self.post_chat(
+            {
+                "model": "gpt-6.1-sol",
+                "messages": [
+                    {"role": "system", "content": "Workspace rules " + ("s" * 1000)},
+                    {"role": "user", "content": shared_prefix + "Task A: fix login"},
+                ],
+            }
+        )
+        self.assertEqual(st1, 200)
+        b1 = json.loads(self.upstream.requests[-1]["body"].decode("utf-8"))
+        h1 = {k.lower(): v for k, v in self.upstream.requests[-1]["headers"].items()}
+
+        st2, _, _ = self.post_chat(
+            {
+                "model": "gpt-6.1-sol",
+                "messages": [
+                    {"role": "system", "content": "Workspace rules " + ("s" * 1000)},
+                    {"role": "user", "content": shared_prefix + "Task A: fix login"},
+                    {"role": "assistant", "content": "Sure"},
+                    {"role": "user", "content": "Continue"},
+                ],
+            }
+        )
+        self.assertEqual(st2, 200)
+        b2 = json.loads(self.upstream.requests[-1]["body"].decode("utf-8"))
+        h2 = {k.lower(): v for k, v in self.upstream.requests[-1]["headers"].items()}
+
+        st3, _, _ = self.post_chat(
+            {
+                "model": "gpt-6.1-sol",
+                "messages": [
+                    {"role": "system", "content": "Workspace rules " + ("s" * 1000)},
+                    {"role": "user", "content": shared_prefix + "Task B: add tests"},
+                ],
+            }
+        )
+        self.assertEqual(st3, 200)
+        b3 = json.loads(self.upstream.requests[-1]["body"].decode("utf-8"))
+        h3 = {k.lower(): v for k, v in self.upstream.requests[-1]["headers"].items()}
+
+        uuid.UUID(b1["prompt_cache_key"])
+        self.assertEqual(b1["prompt_cache_key"], h1["session_id"])
+        self.assertEqual(b1["prompt_cache_key"], b2["prompt_cache_key"])
+        self.assertEqual(h1["session_id"], h2["session_id"])
+        self.assertNotEqual(b1["prompt_cache_key"], b3["prompt_cache_key"])
         self.assertNotEqual(h1["session_id"], h3["session_id"])
