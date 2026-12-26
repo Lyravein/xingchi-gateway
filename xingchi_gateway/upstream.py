@@ -17,7 +17,15 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 
-from .config import GatewayConfig
+from .config import (
+    DEFAULT_OPENAI_BETA,
+    DEFAULT_ORIGINATOR,
+    GatewayConfig,
+    _is_valid_header_value,
+    _normalize_header_value,
+    _normalize_optional_header,
+    _normalize_user_agent,
+)
 
 _NETWORK_ERRORS = (
     urllib.error.URLError,
@@ -63,37 +71,39 @@ def upstream_headers(
     config: GatewayConfig,
     api_key: str | None = None,
     session_id: str | None = None,
-    body: bytes | None = None,
+    body: bytes | dict | None = None,
 ) -> dict:
     secret = config.api_key if api_key is None else api_key
     accept = "application/json"
-    if isinstance(body, bytes):
+    if isinstance(body, dict):
+        if body.get("stream") is True:
+            accept = "text/event-stream"
+    elif isinstance(body, bytes):
         try:
             payload = json.loads(body.decode("utf-8"))
             if isinstance(payload, dict) and payload.get("stream") is True:
                 accept = "text/event-stream"
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
             pass
 
-    originator = getattr(config, "originator", "codex_cli_rs")
-    originator = str(originator).strip()
-    if not originator or "\r" in originator or "\n" in originator:
-        originator = "codex_cli_rs"
     headers = {
         "Authorization": f"Bearer {secret}",
         "Content-Type": "application/json",
         "Accept": accept,
-        "User-Agent": config.user_agent,
-        "originator": originator,
+        "User-Agent": _normalize_user_agent(getattr(config, "user_agent", None)),
+        "originator": _normalize_header_value(
+            getattr(config, "originator", DEFAULT_ORIGINATOR), DEFAULT_ORIGINATOR
+        ),
     }
-    openai_beta = getattr(config, "openai_beta", "responses=experimental")
-    openai_beta = str(openai_beta).strip()
-    if "\r" in openai_beta or "\n" in openai_beta:
-        openai_beta = "responses=experimental"
+    openai_beta = _normalize_optional_header(
+        getattr(config, "openai_beta", DEFAULT_OPENAI_BETA), DEFAULT_OPENAI_BETA
+    )
     if openai_beta:
         headers["OpenAI-Beta"] = openai_beta
-    if isinstance(session_id, str) and session_id.strip():
-        headers["session_id"] = session_id.strip()
+    if isinstance(session_id, str):
+        normalized_session_id = session_id.strip()
+        if normalized_session_id and _is_valid_header_value(normalized_session_id):
+            headers["session_id"] = normalized_session_id
     return headers
 
 

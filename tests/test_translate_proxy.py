@@ -227,6 +227,84 @@ class TranslateProxyTests(GatewayTestCase):
         headers = upstream_headers(config)
         self.assertNotIn("OpenAI-Beta", headers)
 
+    def test_invalid_configured_header_values_fall_back_to_defaults(self):
+        from xingchi_gateway.config import DEFAULT_OPENAI_BETA, DEFAULT_ORIGINATOR
+        from xingchi_gateway.upstream import upstream_headers
+
+        invalid_values = ("bad\r\nvalue", "bad\n value", "bad\x00value", "bad€value", "\x01")
+        for value in invalid_values:
+            with self.subTest(value=value, header="User-Agent"):
+                config = create_config(
+                    api_key=UPSTREAM_KEY, user_agent=value, originator=DEFAULT_ORIGINATOR
+                )
+                headers = upstream_headers(config)
+                self.assertTrue(all(ord(ch) >= 0x20 and ord(ch) != 0x7f and ord(ch) <= 0xff for ch in headers["User-Agent"]))
+                self.assertNotIn(value, headers["User-Agent"])
+
+            with self.subTest(value=value, header="originator/openai_beta"):
+                config = create_config(
+                    api_key=UPSTREAM_KEY, originator=value, openai_beta=value
+                )
+                headers = upstream_headers(config)
+                self.assertEqual(headers["originator"], DEFAULT_ORIGINATOR)
+                self.assertEqual(headers["OpenAI-Beta"], DEFAULT_OPENAI_BETA)
+
+    def test_empty_originator_and_openai_beta_environment_values(self):
+        import os
+        from unittest.mock import patch
+
+        from xingchi_gateway.config import config_from_env
+        from xingchi_gateway.upstream import upstream_headers
+
+        with patch.dict(
+            os.environ,
+            {
+                "XINGCHI_API_KEY": UPSTREAM_KEY,
+                "XINGCHI_ORIGINATOR": "",
+                "XINGCHI_OPENAI_BETA": "",
+            },
+            clear=True,
+        ):
+            config = config_from_env()
+        self.assertEqual(config.originator, "codex_cli_rs")
+        self.assertEqual(config.openai_beta, "")
+        headers = upstream_headers(config)
+        self.assertEqual(headers["originator"], "codex_cli_rs")
+        self.assertNotIn("OpenAI-Beta", headers)
+
+        config = create_config(api_key=UPSTREAM_KEY, originator="")
+        self.assertEqual(config.originator, "codex_cli_rs")
+
+    def test_invalid_user_agent_environment_and_terminal_fallbacks(self):
+        import os
+        from unittest.mock import patch
+
+        from xingchi_gateway import config
+        from xingchi_gateway.config import default_codex_user_agent
+
+        invalid_values = ("bad\r\nvalue", "\n ", "bad\x00value", "€", "\x01")
+        for value in invalid_values:
+            with self.subTest(value=value, source="XINGCHI_USER_AGENT"):
+                env = dict(os.environ, XINGCHI_USER_AGENT=value)
+                with patch.object(config.os, "environ", env):
+                    user_agent = create_config(api_key=UPSTREAM_KEY).user_agent
+                self.assertEqual(user_agent, default_codex_user_agent())
+                self.assertTrue(all(0x20 <= ord(ch) <= 0xff and ord(ch) != 0x7f for ch in user_agent))
+
+            with self.subTest(value=value, source="TERM_PROGRAM"):
+                env = dict(os.environ, XINGCHI_USER_AGENT="", TERM_PROGRAM=value, TERM="")
+                with patch.object(config.os, "environ", env):
+                    user_agent = default_codex_user_agent()
+                self.assertTrue(all(0x20 <= ord(ch) <= 0xff and ord(ch) != 0x7f for ch in user_agent))
+                self.assertTrue(user_agent.endswith(" unknown"))
+
+            with self.subTest(value=value, source="TERM"):
+                env = dict(os.environ, XINGCHI_USER_AGENT="", TERM_PROGRAM="", TERM=value)
+                with patch.object(config.os, "environ", env):
+                    user_agent = create_config(api_key=UPSTREAM_KEY).user_agent
+                self.assertTrue(user_agent.endswith(" unknown"))
+                self.assertTrue(all(0x20 <= ord(ch) <= 0xff and ord(ch) != 0x7f for ch in user_agent))
+
     def test_3_text_response_usage_and_no_instructions(self):
         self.upstream.fixture["responses_payload"] = {
             "id": "resp_text",

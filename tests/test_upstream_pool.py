@@ -4,7 +4,7 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from xingchi_gateway.config import create_config
+from xingchi_gateway.config import GatewayConfig, create_config
 from xingchi_gateway.upstream import _POOL, request_upstream
 
 from .helpers import GATEWAY_KEY, UPSTREAM_KEY, GatewayTestCase
@@ -54,6 +54,46 @@ class UpstreamPoolTests(GatewayTestCase):
         self.assertEqual(json_headers["originator"], "codex_cli_rs")
         self.assertEqual(json_headers["User-Agent"], "custom-agent/1.0")
         self.assertNotIn("OpenAI-Beta", json_headers)
+
+    def test_direct_config_header_normalization_and_session_validation(self):
+        from xingchi_gateway.config import default_codex_user_agent
+        from xingchi_gateway.upstream import upstream_headers
+
+        defaults = upstream_headers(GatewayConfig(api_key="edge-key"))
+        self.assertEqual(defaults["User-Agent"], default_codex_user_agent())
+
+        config = GatewayConfig(
+            api_key="edge-key", user_agent="", originator=None, openai_beta=None
+        )
+        headers = upstream_headers(config)
+        self.assertEqual(headers["User-Agent"], default_codex_user_agent())
+        self.assertEqual(headers["originator"], "codex_cli_rs")
+        self.assertEqual(headers["OpenAI-Beta"], "responses=experimental")
+        self.assertNotIn("None", headers.values())
+
+        disabled_beta = GatewayConfig(api_key="edge-key", openai_beta="off")
+        self.assertNotIn("OpenAI-Beta", upstream_headers(disabled_beta))
+        self.assertEqual(
+            upstream_headers(config, body={"stream": True})["Accept"],
+            "text/event-stream",
+        )
+
+        for session_id in ("bad\x01id", "bad€id"):
+            with self.subTest(session_id=session_id):
+                self.assertNotIn(
+                    "session_id", upstream_headers(config, session_id=session_id)
+                )
+        self.assertEqual(
+            upstream_headers(config, session_id=" valid-id ")["session_id"],
+            "valid-id",
+        )
+
+    def test_deeply_nested_json_body_keeps_default_accept(self):
+        from xingchi_gateway.upstream import upstream_headers
+
+        deep_json = b"[" * 2000 + b'{"stream":true}' + b"]" * 2000
+        headers = upstream_headers(create_config(api_key="edge-key"), body=deep_json)
+        self.assertEqual(headers["Accept"], "application/json")
 
     def test_55_reuses_keep_alive_connection_and_retries_stale_socket(self):
         client_ports = []
