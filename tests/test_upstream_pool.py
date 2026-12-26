@@ -81,6 +81,35 @@ class UpstreamPoolTests(GatewayTestCase):
             server.server_close()
             thread.join(timeout=2)
 
+    def test_91_read_stream_response_enforces_line_and_event_limits(self):
+        import io
+        from unittest.mock import patch
+        from xingchi_gateway import upstream
+        from xingchi_gateway.upstream import UpstreamStreamError
+
+        with patch.object(upstream, "_MAX_SSE_LINE_BYTES", 12), patch.object(
+            upstream, "_MAX_SSE_EVENT_BYTES", 20
+        ):
+            # Boundary-sized: line len == 12 accepted, total event 19 <= 20.
+            ok = list(
+                upstream.read_stream_response(
+                    io.BytesIO(b"event: e\ndata: 12345\n\n")
+                )
+            )
+            self.assertEqual(ok, [("e", "12345")])
+
+            with self.assertRaises(UpstreamStreamError) as ctx:
+                list(upstream.read_stream_response(io.BytesIO(b"data: 123456789\n")))
+            self.assertEqual(ctx.exception.reason, "sse_line_too_large")
+
+            with self.assertRaises(UpstreamStreamError) as ctx:
+                list(
+                    upstream.read_stream_response(
+                        io.BytesIO(b"data: 12345\ndata: 12345\n\n")
+                    )
+                )
+            self.assertEqual(ctx.exception.reason, "sse_event_too_large")
+
     def test_65_undrained_sse_stream_does_not_poison_pool(self):
         from xingchi_gateway.upstream import read_stream_response
 

@@ -186,6 +186,50 @@ class DebugDumpTests(GatewayTestCase):
             finally:
                 self.stop_admin_server(server, thread)
 
+    def test_non_stream_body_read_error_dumps_502_for_both_endpoints(self):
+        from unittest.mock import patch
+
+        class BrokenResponse:
+            status = 200
+            headers = {"Content-Type": "application/json"}
+
+            def read(self):
+                raise OSError("upstream body read failed")
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            server, thread = self.start_server(
+                debug_dump=True, debug_dir=directory
+            )
+            try:
+                with patch(
+                    "xingchi_gateway.proxy.request_upstream",
+                    side_effect=lambda *args, **kwargs: BrokenResponse(),
+                ):
+                    for path, body in (
+                        ("/v1/responses", {"model": "gpt-6.1-sol", "input": "test"}),
+                        ("/v1/chat/completions", CHAT_BODY),
+                    ):
+                        status, _ = self.request_port(
+                            server.server_address[1],
+                            "POST",
+                            path,
+                            body,
+                            authorization=GATEWAY_KEY,
+                        )
+                        self.assertEqual(status, 502)
+
+                response_dumps = self.dump_files(directory, "response")
+                self.assertEqual(len(response_dumps), 2)
+                self.assertEqual(
+                    [self.read_dump(path)["status"] for path in response_dumps],
+                    [502, 502],
+                )
+            finally:
+                self.stop_admin_server(server, thread)
+
     def test_45_debug_dump_writes_upstream_on_error(self):
         self.upstream.fixture["responses_status"] = 403
         self.upstream.fixture["responses_payload"] = {

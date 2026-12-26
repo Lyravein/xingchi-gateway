@@ -6,6 +6,7 @@ Does not open network connections or start the server.
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 
@@ -91,7 +92,7 @@ def _validate_port(port: int) -> int:
 
 
 def _validate_timeout(timeout: float) -> float:
-    if timeout <= 0:
+    if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("GATEWAY_UPSTREAM_TIMEOUT must be greater than zero")
     return timeout
 

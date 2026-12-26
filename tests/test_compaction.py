@@ -154,6 +154,22 @@ class CompactionTests(GatewayTestCase):
         self.assertLessEqual(len(dropped), 90)
         self.assertNotIn("Earlier conversation history", json.dumps(dropped))
 
+        paired_items = [
+            {"type": "function_call", "call_id": f"c{i}", "name": "tool", "arguments": "{}"}
+            for i in range(8)
+        ] + [
+            {"type": "function_call_output", "call_id": f"c{i}", "output": "ok"}
+            for i in range(8)
+        ]
+        dropped_pairs, _ = compact_input_items(
+            paired_items, max_items=8, mode="drop"
+        )
+        self.assertTrue(dropped_pairs)
+        self.assertEqual(
+            sum(item.get("type") == "function_call_output" for item in dropped_pairs),
+            0,
+        )
+
         untouched, off_count = compact_input_items(items_91, max_items=90, mode="off")
         self.assertEqual(off_count, 0)
         self.assertEqual(len(untouched), 91)
@@ -620,7 +636,7 @@ class CompactionTests(GatewayTestCase):
         )
         self.assertLessEqual(summary_chars, 12000)
 
-    def test_73_fold_mode_never_empties_tail_when_clean_cut_hits_end(self):
+    def test_73_fold_mode_moves_orphan_outputs_into_summary_when_cut_hits_end(self):
         items = [
             {"role": "user", "content": [{"type": "input_text", "text": "Awal"}]},
             {"type": "function_call", "call_id": "call_span", "name": "ls", "arguments": "{}"},
@@ -630,10 +646,12 @@ class CompactionTests(GatewayTestCase):
             ],
         ]
         compacted, folded = compact_input_items(items, max_items=8, mode="fold")
-        self.assertGreater(folded, 0)
-        self.assertGreater(len(compacted), 1)
-        self.assertLessEqual(len(compacted), 8)
-        self.assertEqual(compacted[-1]["output"], "out 9")
+        self.assertEqual(folded, len(items))
+        self.assertEqual(len(compacted), 1)
+        transcript = compacted[0]["content"][0]["text"]
+        self.assertIn("out 0", transcript)
+        self.assertIn("out 9", transcript)
+        self._assert_no_orphan_outputs(compacted)
 
     def test_74_char_budget_protects_first_entry_and_trims_reasoning_first(self):
         goal = "TUJUAN_UTAMA_" + ("x" * 1000)
@@ -705,3 +723,117 @@ class CompactionTests(GatewayTestCase):
         self.assertEqual(status, 200)
         sent = json.loads(self.upstream.requests[-1]["body"].decode("utf-8"))
         self.assertEqual(len(sent["input"]), 120)
+
+    def _assert_no_orphan_outputs(self, items):
+        tail_call_ids = {
+            item.get("call_id")
+            for item in items
+            if isinstance(item, dict)
+            and item.get("type") == "function_call"
+            and isinstance(item.get("call_id"), str)
+            and item.get("call_id")
+        }
+        for item in items:
+            if isinstance(item, dict) and item.get("type") == "function_call_output":
+                self.assertIn(item.get("call_id"), tail_call_ids)
+
+    def test_93_orphan_outputs_removed_from_tail_in_fold_and_drop(self):
+        items = [
+            {"role": "user", "content": [{"type": "input_text", "text": "Awal"}]},
+            {"type": "function_call", "call_id": "call_span", "name": "ls", "arguments": "{}"},
+            *[
+                {"type": "function_call_output", "call_id": "call_span", "output": f"out {i}"}
+                for i in range(8)
+            ],
+            {"role": "user", "content": [{"type": "input_text", "text": "Tail"}]},
+            {"type": "function_call_output", "call_id": "call_span", "output": "out 8"},
+        ]
+        folded_items, folded_count = compact_input_items(
+            items, max_items=8, mode="fold"
+        )
+        self.assertEqual(folded_items[-1], items[10])
+        self.assertEqual(folded_count, 11)
+        self._assert_no_orphan_outputs(folded_items)
+        self.assertIn("out 8", folded_items[0]["content"][0]["text"])
+
+        dropped_items, dropped_count = compact_input_items(
+            items, max_items=8, mode="drop"
+        )
+        self.assertEqual(dropped_items, [items[10]])
+        self.assertEqual(dropped_count, 11)
+        self._assert_no_orphan_outputs(dropped_items)
+
+    def test_94_fallback_cut_avoids_splitting_call_and_output(self):
+        from xingchi_gateway.compaction import _fallback_cut
+
+        items = [
+            {"role": "user", "content": [{"type": "input_text", "text": "u"}]},
+            {"type": "function_call", "call_id": "c1", "name": "ls", "arguments": "{}"},
+            {"role": "user", "content": [{"type": "input_text", "text": "v"}]},
+            {"type": "function_call_output", "call_id": "c1", "output": "x"},
+            {"type": "function_call_output", "call_id": "c1", "output": "y"},
+        ]
+        self.assertEqual(_fallback_cut(items, target_cut=2, min_cut=1), 1)
+
+    def test_95_compact_max_chars_enforced_for_small_budgets(self):
+        items = [
+            {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Tujuan " + "g" * 200}],
+            },
+            *[
+                {
+                    "role": "user" if i % 2 == 0 else "assistant",
+                    "content": [
+                        {
+                            "type": "input_text" if i % 2 == 0 else "output_text",
+                            "text": "Isi " + "x" * 300,
+                        }
+                    ],
+                }
+                for i in range(12)
+            ],
+        ]
+        for budget in (80, 500):
+            compacted, folded = compact_input_items(
+                items, max_items=8, mode="fold", compact_max_chars=budget
+            )
+            self.assertGreater(folded, 0)
+            transcript = compacted[0]["content"][0]["text"]
+            self.assertLessEqual(len(transcript), budget)
+
+        many = [
+            {
+                "role": "user" if i % 2 == 0 else "assistant",
+                "content": [
+                    {
+                        "type": "input_text" if i % 2 == 0 else "output_text",
+                        "text": f"Item {i} " + "y" * 200,
+                    }
+                ],
+            }
+            for i in range(120)
+        ]
+        compacted_many, _ = compact_input_items(
+            many, max_items=90, mode="fold", compact_max_chars=300
+        )
+        summary_chars = sum(
+            len(item["content"][0]["text"])
+            for item in compacted_many
+            if isinstance(item, dict)
+            and item.get("role") == "user"
+            and isinstance(item.get("content"), list)
+            and item["content"]
+            and "Earlier conversation history" in item["content"][0].get("text", "")
+        )
+        self.assertGreater(summary_chars, 0)
+        self.assertLessEqual(summary_chars, 300)
+
+    def test_96_config_rejects_non_finite_timeout(self):
+        for bad_timeout in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                create_config(
+                    api_key=UPSTREAM_KEY,
+                    keys_file=self.keys_path,
+                    upstream_timeout=bad_timeout,
+                )

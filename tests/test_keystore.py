@@ -9,6 +9,25 @@ from .helpers import GatewayTestCase
 
 
 class KeystoreTests(GatewayTestCase):
+    def test_102_keystore_handles_non_list_group_keys(self):
+        path = os.path.join(self.keys_dir.name, "null-keys.json")
+        store = KeyStore(path)
+        store.save({
+            "groups": [{
+                "slug": "rusak",
+                "name": "Rusak",
+                "protocol": "responses",
+                "keys": None,
+            }]
+        })
+        self.assertEqual(store.list_groups()[0]["keys"], [])
+        self.assertEqual(store.select_candidates("rusak"), [])
+        self.assertIsNone(store.select_key("rusak"))
+        added = store.add_key("rusak", "test-key-bukan-asli", "baru")
+        self.assertEqual(added["label"], "baru")
+        self.assertEqual(len(store.list_groups()[0]["keys"]), 1)
+        self.assertTrue(store.remove_group("rusak"))
+
     def test_11_keystore_save_load_and_permission(self):
         path = os.path.join(self.keys_dir.name, "keystore-test.json")
         store = KeyStore(path)

@@ -37,6 +37,9 @@ _REUSE_ERRORS = (
 
 _SSL_CONTEXT = ssl.create_default_context()
 
+_MAX_SSE_LINE_BYTES = 4 * 1024 * 1024
+_MAX_SSE_EVENT_BYTES = 16 * 1024 * 1024
+
 
 @dataclass
 class UpstreamFailure(Exception):
@@ -388,14 +391,20 @@ def read_stream_response(response):
     """Yield (event_name, data) pairs from an upstream SSE response."""
     event_name = ""
     data_lines: list[bytes] = []
+    event_bytes = 0
 
     while True:
         try:
-            line = response.readline()
+            line = response.readline(_MAX_SSE_LINE_BYTES + 1)
         except (http.client.IncompleteRead, http.client.HTTPException, TimeoutError, socket.timeout, OSError) as exc:
             raise _classify_stream_error(exc) from exc
         if not line:
             break
+        if len(line) > _MAX_SSE_LINE_BYTES:
+            raise UpstreamStreamError(
+                "sse_line_too_large",
+                f"SSE line exceeds {_MAX_SSE_LINE_BYTES} bytes",
+            )
         line = line.rstrip(b"\r\n")
         if not line:
             if data_lines:
@@ -406,9 +415,16 @@ def read_stream_response(response):
                 yield event_name, data
             event_name = ""
             data_lines = []
+            event_bytes = 0
             continue
         if line.startswith(b":"):
             continue
+        event_bytes += len(line)
+        if event_bytes > _MAX_SSE_EVENT_BYTES:
+            raise UpstreamStreamError(
+                "sse_event_too_large",
+                f"SSE event exceeds {_MAX_SSE_EVENT_BYTES} bytes",
+            )
         if line.startswith(b"event:"):
             event_name = line[len(b"event:"):].strip().decode(
                 "utf-8", "replace"

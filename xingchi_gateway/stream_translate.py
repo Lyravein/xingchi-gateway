@@ -57,6 +57,8 @@ _READINESS_EVENTS = frozenset(
     }
 )
 
+_MAX_PENDING_WS_CHARS = 256
+
 
 class ChatStreamState(_StreamToolsMixin):
     """Pure state machine mapping Responses SSE events into Chat chunks."""
@@ -87,16 +89,25 @@ class ChatStreamState(_StreamToolsMixin):
         self._unkeyed_text_len = 0
         self._unkeyed_refusal_chunks: list[str] = []
         self._unkeyed_refusal_len = 0
+        self._pending_ws: list[str] = []
+        self._pending_ws_len = 0
+        self._emitted_ws = False
         self.next_tool_index = 0
 
     def has_useful_output(self) -> bool:
-        return self.function_called or self.text_chars > 0 or self.refusal_chars > 0
+        return (
+            self.function_called
+            or self.text_chars > 0
+            or self.refusal_chars > 0
+            or self._pending_ws_len > 0
+        )
 
     def has_visible_output(self) -> bool:
         return (
             self.function_called
             or self.non_ws_text_chars > 0
             or self.refusal_chars > 0
+            or self._emitted_ws
         )
 
     def reset_for_retry(self) -> None:
@@ -124,6 +135,9 @@ class ChatStreamState(_StreamToolsMixin):
         self._unkeyed_text_len = 0
         self._unkeyed_refusal_chunks.clear()
         self._unkeyed_refusal_len = 0
+        self._pending_ws = []
+        self._pending_ws_len = 0
+        self._emitted_ws = False
         self.next_tool_index = 0
 
     def update_metadata(self, data: dict) -> None:
@@ -236,6 +250,25 @@ class ChatStreamState(_StreamToolsMixin):
             content_idx = 0
         return (out_idx, content_idx)
 
+    def take_pending_ws(self) -> str:
+        """Return buffered leading whitespace and clear it."""
+        pending = "".join(self._pending_ws)
+        self._pending_ws = []
+        self._pending_ws_len = 0
+        return pending
+
+    def flush_pending_ws(self) -> list[dict]:
+        """Emit buffered leading whitespace as a final content chunk."""
+        pending = self.take_pending_ws()
+        if not pending:
+            return []
+        self.text_chars += len(pending)
+        self._unkeyed_text_chunks.append(pending)
+        self._unkeyed_text_len += len(pending)
+        delta = self._delta()
+        delta["content"] = pending
+        return [self.build_chunk(delta)]
+
     def _emit_text(
         self,
         key: tuple[int, int] | None,
@@ -244,6 +277,17 @@ class ChatStreamState(_StreamToolsMixin):
     ) -> list[dict]:
         if not text:
             return []
+        if not is_refusal:
+            if not self.has_visible_output() and text.isspace():
+                self._pending_ws.append(text)
+                self._pending_ws_len += len(text)
+                if self._pending_ws_len > _MAX_PENDING_WS_CHARS:
+                    text = self.take_pending_ws()
+                    self._emitted_ws = True
+                else:
+                    return []
+            elif self._pending_ws_len:
+                text = self.take_pending_ws() + text
         tlen = len(text)
         if is_refusal:
             self.refusal_chars += tlen
@@ -274,6 +318,10 @@ class ChatStreamState(_StreamToolsMixin):
     ) -> list[dict]:
         if not isinstance(full_text, str) or not full_text:
             return []
+        if not is_refusal and self._pending_ws_len:
+            pending = self.take_pending_ws()
+            if not full_text.startswith(pending):
+                full_text = pending + full_text
         chunks_store = self._refusal_chunks if is_refusal else self._text_chunks
         lens_store = self._refusal_lens if is_refusal else self._text_lens
         unkeyed_chunks = (
@@ -417,11 +465,17 @@ class ChatStreamState(_StreamToolsMixin):
         if event_type in ("response.completed", "response.incomplete"):
             self.update_metadata(event)
             chunks = self._reconcile_completed_output(event)
+            chunks.extend(self.flush_pending_ws())
             chunks.append(self._completed_chunk(self._finish_reason(event)))
             return chunks
         if event_type == "response.failed":
             self.update_metadata(event)
             return [self._completed_chunk("error", self._extract_failed_error(event))]
+        if event_type == "error":
+            self.update_metadata(event)
+            nested = event.get("error")
+            source = {"error": nested} if isinstance(nested, dict) else {"error": event}
+            return [self._completed_chunk("error", self._extract_failed_error(source))]
         return []
 
 
@@ -439,7 +493,16 @@ def stream_closed_chunk(state: ChatStreamState) -> dict:
 def stream_done_chunk(state: ChatStreamState) -> dict:
     """Final chunk when upstream sends [DONE] without response.completed."""
     finish = "tool_calls" if state.function_called else "stop"
-    chunk = state.build_chunk({}, finish)
+    pending = state.take_pending_ws()
+    delta: dict = {}
+    if pending:
+        state.text_chars += len(pending)
+        state._unkeyed_text_chunks.append(pending)
+        state._unkeyed_text_len += len(pending)
+        delta["content"] = pending
+        if state.first_chunk:
+            delta["role"] = "assistant"
+    chunk = state.build_chunk(delta, finish)
     chunk["usage"] = state.usage
     return chunk
 

@@ -23,15 +23,39 @@ DEFAULT_INSTRUCTIONS = "You are a helpful assistant."
 
 
 def strip_instructions(value):
-    if isinstance(value, dict):
-        return {
-            key: strip_instructions(item)
-            for key, item in value.items()
-            if key != "instructions"
-        }
-    if isinstance(value, list):
-        return [strip_instructions(item) for item in value]
-    return value
+    if not isinstance(value, (dict, list)):
+        return value
+    result = {} if isinstance(value, dict) else []
+    stack = [(value, result)]
+    while stack:
+        source, target = stack.pop()
+        if isinstance(source, dict):
+            for key, item in source.items():
+                if key == "instructions":
+                    continue
+                if isinstance(item, dict):
+                    child = {}
+                    target[key] = child
+                    stack.append((item, child))
+                elif isinstance(item, list):
+                    child = []
+                    target[key] = child
+                    stack.append((item, child))
+                else:
+                    target[key] = item
+        else:
+            for item in source:
+                if isinstance(item, dict):
+                    child = {}
+                    target.append(child)
+                    stack.append((item, child))
+                elif isinstance(item, list):
+                    child = []
+                    target.append(child)
+                    stack.append((item, child))
+                else:
+                    target.append(item)
+    return result
 
 
 def extract_text(value) -> str:
@@ -82,6 +106,10 @@ def _user_content_parts(content) -> list[dict]:
         if not isinstance(part, dict):
             continue
         part_type = part.get("type")
+        if part_type == "input_audio" and isinstance(part.get("input_audio"), dict):
+            flush_text()
+            result.append({"type": "input_audio", "input_audio": part["input_audio"]})
+            continue
         if part_type == "image_url":
             image_field = part.get("image_url")
             url = (
@@ -229,24 +257,35 @@ def sanitize_tool_pairs_checked(items: list) -> tuple[list, bool]:
     if not isinstance(items, list):
         return items, False
 
-    seen_calls: set[str] = set()
-    answered_calls: set[str] = set()
-    for item in items:
+    call_positions: dict[str, list[int]] = {}
+    output_positions: dict[str, list[int]] = {}
+    for idx, item in enumerate(items):
         if not isinstance(item, dict):
             continue
         item_type = item.get("type")
         if item_type == "function_call":
             call_id = item.get("call_id") or item.get("id")
             if isinstance(call_id, str) and call_id:
-                seen_calls.add(call_id)
+                call_positions.setdefault(call_id, []).append(idx)
         elif item_type == "function_call_output":
             call_id = item.get("call_id")
-            if isinstance(call_id, str) and call_id in seen_calls:
-                answered_calls.add(call_id)
+            if isinstance(call_id, str) and call_id:
+                output_positions.setdefault(call_id, []).append(idx)
+
+    matched_calls: set[int] = set()
+    matched_outputs: set[int] = set()
+    for call_id, positions in call_positions.items():
+        outputs = output_positions.get(call_id, [])
+        output_cursor = 0
+        for call_idx in positions:
+            while output_cursor < len(outputs) and outputs[output_cursor] < call_idx:
+                output_cursor += 1
+            if output_cursor < len(outputs):
+                matched_calls.add(call_idx)
+                matched_outputs.add(outputs[output_cursor])
+                output_cursor += 1
 
     sanitized: list = []
-    emitted_calls: set[str] = set()
-    emitted_outputs: set[str] = set()
     changed = False
     for idx, item in enumerate(items):
         if not isinstance(item, dict):
@@ -255,11 +294,14 @@ def sanitize_tool_pairs_checked(items: list) -> tuple[list, bool]:
         item_type = item.get("type")
         if item_type == "function_call":
             raw_cid = item.get("call_id") or item.get("id")
-            call_id = (
-                raw_cid
-                if isinstance(raw_cid, str) and raw_cid
-                else f"call_hist_{idx}"
-            )
+            valid_raw = isinstance(raw_cid, str) and bool(raw_cid)
+            call_id = raw_cid if valid_raw else f"call_hist_{idx}"
+            if idx not in matched_calls:
+                positions = call_positions.get(call_id) or []
+                first_for_id = not valid_raw or not positions or positions[0] == idx
+                if not first_for_id:
+                    changed = True
+                    continue
             norm_args = _normalize_call_args(item.get("arguments", ""))
             if item.get("call_id") == call_id and item.get("arguments") == norm_args:
                 sanitized.append(item)
@@ -269,10 +311,8 @@ def sanitize_tool_pairs_checked(items: list) -> tuple[list, bool]:
                 cleaned["call_id"] = call_id
                 cleaned["arguments"] = norm_args
                 sanitized.append(cleaned)
-            emitted_calls.add(call_id)
-            if call_id not in answered_calls:
+            if idx not in matched_calls:
                 changed = True
-                emitted_outputs.add(call_id)
                 sanitized.append(
                     {
                         "type": "function_call_output",
@@ -282,13 +322,10 @@ def sanitize_tool_pairs_checked(items: list) -> tuple[list, bool]:
                 )
         elif item_type == "function_call_output":
             call_id = item.get("call_id")
-            if (
-                isinstance(call_id, str)
-                and call_id in emitted_calls
-                and call_id not in emitted_outputs
-            ):
-                emitted_outputs.add(call_id)
+            if idx in matched_outputs:
                 sanitized.append(item)
+            elif isinstance(call_id, str) and call_id in call_positions:
+                changed = True
             else:
                 changed = True
                 cid = call_id if isinstance(call_id, str) and call_id else "unknown"
@@ -319,9 +356,15 @@ def derive_prompt_cache_key(
 ) -> str:
     """Derive a deterministic UUID prompt_cache_key from full turn-0 context."""
     hasher = hashlib.sha256()
-    hasher.update(model.encode("utf-8", "replace"))
+    model_text = model if isinstance(model, str) else ("" if model is None else str(model))
+    instructions_text = (
+        instructions
+        if isinstance(instructions, str)
+        else ("" if instructions is None else str(instructions))
+    )
+    hasher.update(model_text.encode("utf-8", "replace"))
     hasher.update(b"\x00")
-    hasher.update(instructions.encode("utf-8", "replace"))
+    hasher.update(instructions_text.encode("utf-8", "replace"))
     if isinstance(input_items, list):
         for item in input_items:
             if not isinstance(item, dict):
@@ -335,10 +378,32 @@ def derive_prompt_cache_key(
                 if text and not text.startswith("[Earlier conversation history"):
                     hasher.update(b"\x00")
                     hasher.update(text.encode("utf-8", "replace"))
+                content = item.get("content")
+                if isinstance(content, list):
+                    for part in content:
+                        if not isinstance(part, dict):
+                            continue
+                        if part.get("type") != "input_image":
+                            continue
+                        image_url = part.get("image_url")
+                        if isinstance(image_url, str):
+                            hasher.update(b"\x00image:")
+                            hasher.update(image_url.encode("utf-8", "replace"))
+                        file_id = part.get("file_id")
+                        if isinstance(file_id, str):
+                            hasher.update(b"\x00file_id:")
+                            hasher.update(file_id.encode("utf-8", "replace"))
+                        detail = part.get("detail")
+                        if isinstance(detail, str):
+                            hasher.update(b"\x00detail:")
+                            hasher.update(detail.encode("utf-8", "replace"))
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"session:{hasher.hexdigest()}"))
 
 
 def translate_chat_request(body: dict) -> dict:
+    model = body.get("model")
+    if model is not None and not isinstance(model, str):
+        raise ValueError("model must be a string")
     messages = body.get("messages")
     if not isinstance(messages, list):
         messages = []
@@ -354,7 +419,7 @@ def translate_chat_request(body: dict) -> dict:
     input_items, _ = sanitize_tool_pairs_checked(input_items)
 
     responses_body: dict = {
-        "model": body.get("model") or DEFAULT_MODEL,
+        "model": model or DEFAULT_MODEL,
         "input": input_items,
     }
     responses_body["instructions"] = (
@@ -412,10 +477,15 @@ def response_finish_reason(response: dict) -> str:
 
     incomplete = response.get("incomplete_details")
     if isinstance(incomplete, dict):
-        if incomplete.get("reason") == "max_output_tokens":
+        reason = incomplete.get("reason")
+        if reason == "content_filter":
+            return "content_filter"
+        if reason == "max_output_tokens":
             return "length"
     if response.get("status") == "incomplete":
         if incomplete is not None and isinstance(incomplete, dict):
+            if incomplete.get("reason") == "content_filter":
+                return "content_filter"
             if incomplete.get("reason") == "max_output_tokens":
                 return "length"
         return "length"
@@ -438,6 +508,19 @@ def _collect_message_text(item: dict) -> list[str]:
     return parts
 
 
+def _collect_refusal_text(item: dict) -> str:
+    parts: list[str] = []
+    content = item.get("content")
+    if isinstance(content, list):
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != "refusal":
+                continue
+            text = part.get("refusal") or part.get("text")
+            if isinstance(text, str) and text:
+                parts.append(text)
+    return "".join(parts)
+
+
 def _collect_function_call(item: dict) -> dict:
     call_id = item.get("call_id") or item.get("id")
     return {
@@ -453,6 +536,7 @@ def _collect_function_call(item: dict) -> dict:
 def translate_responses_to_chat(response: dict, fallback_model: str) -> dict:
     response = strip_instructions(response)
     text_parts: list[str] = []
+    refusal_parts: list[str] = []
     tool_calls: list[dict] = []
 
     output = response.get("output")
@@ -463,6 +547,9 @@ def translate_responses_to_chat(response: dict, fallback_model: str) -> dict:
             item_type = item.get("type")
             if item_type == "message":
                 text_parts.extend(_collect_message_text(item))
+                refusal_text = _collect_refusal_text(item)
+                if refusal_text:
+                    refusal_parts.append(refusal_text)
             elif item_type == "output_text":
                 text = item.get("text")
                 if isinstance(text, str):
@@ -476,6 +563,9 @@ def translate_responses_to_chat(response: dict, fallback_model: str) -> dict:
             text_parts.append(output_text)
 
     message: dict = {"role": "assistant", "content": "".join(text_parts)}
+    refusal_text = "".join(refusal_parts)
+    if refusal_text:
+        message["refusal"] = refusal_text
     if tool_calls:
         message["tool_calls"] = tool_calls
 

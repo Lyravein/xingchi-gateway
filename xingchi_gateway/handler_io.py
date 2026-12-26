@@ -159,6 +159,8 @@ class HandlerIO:
             if size < 0:
                 return b""
             if size == 0:
+                trailer_bytes = 0
+                trailer_lines = 0
                 while True:
                     try:
                         trailer = self.rfile.readline(65536)
@@ -166,6 +168,14 @@ class HandlerIO:
                         break
                     if not trailer or trailer in (b"\r\n", b"\n"):
                         break
+                    trailer_bytes += len(trailer)
+                    trailer_lines += 1
+                    if (
+                        total + trailer_bytes > limit
+                        or trailer_bytes > 65536
+                        or trailer_lines > 64
+                    ):
+                        raise RequestBodyTooLarge()
                 break
             total += size
             if total > limit:
@@ -199,7 +209,7 @@ class HandlerIO:
     def parse_json_body(self, body: bytes) -> tuple[dict | None, bool]:
         try:
             value = json.loads(body.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
             return None, False
         return (value, True) if isinstance(value, dict) else (None, False)
 
@@ -212,24 +222,23 @@ class HandlerIO:
         if getattr(self, "command", "") != "HEAD":
             self.write_bytes(body)
 
-    def flush_client(self) -> None:
+    def flush_client(self) -> bool:
         try:
             self.wfile.flush()
+            return True
         except _CLIENT_GONE:
-            pass
+            return False
 
     def write_sse_json(self, payload: dict) -> bool:
         data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         if not self.write_bytes(f"data: {data}\n\n".encode("utf-8")):
             return False
-        self.flush_client()
-        return True
+        return self.flush_client()
 
     def write_done(self) -> bool:
         if not self.write_bytes(b"data: [DONE]\n\n"):
             return False
-        self.flush_client()
-        return True
+        return self.flush_client()
 
     def start_sse(self, status: int = 200, content_type: str = "text/event-stream"):
         self.close_connection = True

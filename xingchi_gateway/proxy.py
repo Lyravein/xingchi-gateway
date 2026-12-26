@@ -238,6 +238,14 @@ class ProxyMixin(TraceMixin, StreamMixin):
                 self._log_event(
                     f"COMPACT proactive {trace.context['route']} {before}->{after} folded={folded}"
                 )
+                if isinstance(compacted.get("input"), list):
+                    cleaned_input, sanitized = sanitize_tool_pairs_checked(
+                        compacted["input"]
+                    )
+                    if sanitized:
+                        compacted = dict(compacted)
+                        compacted["input"] = cleaned_input
+                        sanitized_changed = True
             if (
                 self.config.input_compact_mode != "off"
                 and isinstance(compacted.get("input"), list)
@@ -326,6 +334,13 @@ class ProxyMixin(TraceMixin, StreamMixin):
                 self._log_event(
                     f"COMPACT reactive {trace.context['route']} {before}->{after} folded={folded2}"
                 )
+                if isinstance(retried.get("input"), list):
+                    cleaned_input, sanitized = sanitize_tool_pairs_checked(
+                        retried["input"]
+                    )
+                    if sanitized:
+                        retried = dict(retried)
+                        retried["input"] = cleaned_input
                 retry_body = json.dumps(retried, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 self._last_upstream_body = retry_body
                 response, status, content_type, failure = self.open_with_failover(
@@ -407,6 +422,8 @@ class ProxyMixin(TraceMixin, StreamMixin):
             body = response.read()
         except _READ_ERRORS:
             response.close()
+            self.capture_error(trace, "Upstream unreachable", "upstream_unreachable")
+            self.dump_response(trace, status=502)
             self.send_network_error()
             return
         finally:
@@ -454,7 +471,14 @@ class ProxyMixin(TraceMixin, StreamMixin):
             return
         _, body, resolved = req
 
-        responses_body = translate_chat_request(body)
+        try:
+            responses_body = translate_chat_request(body)
+        except ValueError as exc:
+            self.capture_error(trace, str(exc), "invalid_request")
+            self.send_error_body(
+                400, "invalid_request_error", "invalid_request", str(exc)
+            )
+            return
         response, _, _, failure = self._open_compacted(
             responses_body, None, resolved, trace, already_sanitized=True, chat_body=body
         )
@@ -477,6 +501,8 @@ class ProxyMixin(TraceMixin, StreamMixin):
         try:
             upstream_json_bytes = response.read()
         except _READ_ERRORS:
+            self.capture_error(trace, "Upstream unreachable", "upstream_unreachable")
+            self.dump_response(trace, status=502)
             self.send_network_error()
             return
         finally:

@@ -12,7 +12,7 @@ import time
 
 from .config import DEFAULT_MODEL, DEFAULT_SSE_KEEPALIVE_SECONDS
 from .handler_io import close_quietly
-from .trace import RequestTrace
+from .trace import RequestTrace, sanitize_error_message
 from .translate import (
     ChatStreamState,
     stream_done_chunk,
@@ -38,6 +38,18 @@ _PERMANENT_STREAM_ERRORS = (
 def _is_retryable_stream_failure(err_code: object, err_msg: str) -> bool:
     haystack = f"{err_code or ''} {err_msg or ''}".lower()
     return not any(token in haystack for token in _PERMANENT_STREAM_ERRORS)
+
+
+def _extract_stream_error(parsed: dict) -> tuple[str, object]:
+    nested = parsed.get("response")
+    if not isinstance(nested, dict):
+        nested = parsed
+    err = nested.get("error")
+    if not isinstance(err, dict):
+        err = parsed.get("error") if isinstance(parsed.get("error"), dict) else parsed
+    message = err.get("message") if isinstance(err.get("message"), str) else ""
+    code = err.get("code") if isinstance(err.get("code"), str) else None
+    return message or "Upstream stream error", code
 
 
 class _SseKeepalive:
@@ -72,8 +84,9 @@ class _SseKeepalive:
             if not self._handler.write_bytes(payload):
                 self._dead = True
                 return False
-            if flush:
-                self._handler.flush_client()
+            if flush and not self._handler.flush_client():
+                self._dead = True
+                return False
             self._last_write = time.monotonic()
             return True
 
@@ -101,7 +114,9 @@ class _SseKeepalive:
                 if not self._handler.write_bytes(b": keepalive\n\n"):
                     self._dead = True
                     return
-                self._handler.flush_client()
+                if not self._handler.flush_client():
+                    self._dead = True
+                    return
                 self._last_write = time.monotonic()
 
 
@@ -124,11 +139,13 @@ class StreamMixin:
         keepalive = _SseKeepalive(self, self._keepalive_interval()).start()
         disconnected = False
         saw_done = False
+        saw_terminal_event = False
         stream_error: UpstreamStreamError | None = None
+        terminal_events = ("response.completed", "response.incomplete", "response.failed", "error")
 
         try:
             try:
-                for _, data in read_stream_response(response):
+                for event_name, data in read_stream_response(response):
                     if not data:
                         continue
                     if trace is not None:
@@ -136,23 +153,61 @@ class StreamMixin:
                     if data == "[DONE]":
                         saw_done = True
                     else:
+                        event_type = event_name
                         has_instructions = '"instructions"' in data
+                        has_unicode_escape = "\\u" in data
                         need_usage = trace is not None and '"usage"' in data
-                        if has_instructions or need_usage:
+                        looks_error = event_type == "error" or '"error"' in data
+                        looks_terminal = event_type in terminal_events or any(
+                            marker in data for marker in terminal_events
+                        )
+                        if (
+                            has_instructions
+                            or has_unicode_escape
+                            or need_usage
+                            or looks_error
+                            or looks_terminal
+                            or event_type == "error"
+                        ):
                             try:
                                 parsed = json.loads(data)
                             except json.JSONDecodeError:
                                 parsed = None
-                            if parsed is not None:
+                            except RecursionError:
+                                raise UpstreamStreamError(
+                                    "invalid_event", "Upstream SSE JSON exceeded nesting limit"
+                                )
+                            if isinstance(parsed, dict):
+                                if not event_type:
+                                    nested_type = parsed.get("type")
+                                    if isinstance(nested_type, str):
+                                        event_type = nested_type
                                 if need_usage:
                                     self.capture_stream_usage(trace, parsed)
-                                if has_instructions:
-                                    data = json.dumps(
-                                        strip_instructions(parsed),
-                                        ensure_ascii=False,
-                                        separators=(",", ":"),
-                                    )
-                    if not keepalive.write_bytes(f"data: {data}\n\n".encode("utf-8")):
+                                if has_instructions or has_unicode_escape:
+                                    try:
+                                        data = json.dumps(
+                                            strip_instructions(parsed),
+                                            ensure_ascii=False,
+                                            separators=(",", ":"),
+                                        )
+                                    except RecursionError:
+                                        raise UpstreamStreamError(
+                                            "invalid_event",
+                                            "Upstream SSE JSON exceeded nesting limit",
+                                        )
+                                if event_type in terminal_events:
+                                    saw_terminal_event = True
+                                if event_type in ("response.failed", "error") and trace is not None:
+                                    message, code = _extract_stream_error(parsed)
+                                    self.capture_error(trace, message, code)
+                    lines = []
+                    if event_name:
+                        lines.append(f"event: {event_name}")
+                    for piece in data.split("\n"):
+                        lines.append(f"data: {piece}")
+                    frame = ("\n".join(lines) + "\n\n").encode("utf-8")
+                    if not keepalive.write_bytes(frame):
                         disconnected = True
                         break
             except UpstreamStreamError as exc:
@@ -164,13 +219,19 @@ class StreamMixin:
                 self.dump_response(trace, stream=True)
 
         if disconnected:
+            if not saw_done and not saw_terminal_event:
+                self.capture_error(trace, "client_disconnected")
             self._log_event(f"STREAM_INCOMPLETE {route} reason=client_disconnected")
         elif stream_error is not None:
+            self.capture_error(
+                trace, stream_error.detail or stream_error.reason, stream_error.reason
+            )
             self._log_event(
                 f"STREAM_INCOMPLETE {route} reason={stream_error.reason} "
                 f"detail={stream_error.detail}"
             )
-        elif not saw_done:
+        elif not saw_done and not saw_terminal_event:
+            self.capture_error(trace, "upstream_eof")
             self._log_event(f"STREAM_INCOMPLETE {route} reason=upstream_eof")
 
     def stream_chat_response(
@@ -228,6 +289,10 @@ class StreamMixin:
                             event = json.loads(data)
                         except json.JSONDecodeError:
                             continue
+                        except RecursionError:
+                            raise UpstreamStreamError(
+                                "invalid_event", "Upstream SSE JSON exceeded nesting limit"
+                            )
                         if not isinstance(event, dict):
                             continue
 
@@ -249,7 +314,8 @@ class StreamMixin:
                             if _is_retryable_stream_failure(err_code, err_msg):
                                 self._log_event(
                                     f"STREAM_RETRY {route} reason=response.failed "
-                                    f"text_chars={state.text_chars} error={err_msg!r}"
+                                    f"text_chars={state.text_chars} "
+                                    f"error={sanitize_error_message(str(err_msg), err_code)!r}"
                                 )
                                 close_quietly(current_response)
                                 current_response = None
@@ -272,6 +338,7 @@ class StreamMixin:
                             "response.completed",
                             "response.incomplete",
                             "response.failed",
+                            "error",
                         ):
                             finish_reason = (
                                 chunks[-1]["choices"][0]["finish_reason"]
@@ -288,7 +355,11 @@ class StreamMixin:
                                 or finish_reason in ("length", "error", "content_filter")
                                 or not state.has_useful_output()
                             ):
-                                detail_suffix = f" error={err_msg!r}" if err_msg else ""
+                                detail_suffix = (
+                                    f" error={sanitize_error_message(str(err_msg))!r}"
+                                    if err_msg
+                                    else ""
+                                )
                                 self._log_event(
                                     f"STREAM_FINISH {route} event={event_type} "
                                     f"finish={finish_reason} text_chars={state.text_chars} "
@@ -296,13 +367,13 @@ class StreamMixin:
                                 )
                             sent_completed = True
                             if trace is not None:
-                                if event_type == "response.failed":
+                                if event_type in ("response.failed", "error"):
                                     err_code = (
                                         chunks[-1].get("error", {}).get("code")
                                         if chunks and isinstance(chunks[-1].get("error"), dict)
                                         else None
                                     )
-                                    self.capture_error(trace, err_msg or "response.failed", err_code)
+                                    self.capture_error(trace, err_msg or event_type, err_code)
                                 else:
                                     self.capture_stream_usage(trace, event)
                             if not keepalive.write_done():

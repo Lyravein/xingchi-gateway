@@ -134,8 +134,11 @@ class KeyStore:
             for group in data["groups"]:
                 if not isinstance(group, dict):
                     continue
+                keys = group.get("keys")
+                if not isinstance(keys, list):
+                    keys = []
                 masked_keys = []
-                for key in group.get("keys", []):
+                for key in keys:
                     if not isinstance(key, dict):
                         continue
                     masked = _masked_key(key)
@@ -240,13 +243,18 @@ class KeyStore:
         with self._lock:
             data = self.load()
             groups = data["groups"]
-            removed_ids = [
-                key.get("id")
-                for group in groups
-                if isinstance(group, dict) and group.get("slug") == slug
-                for key in group.get("keys", [])
-                if isinstance(key, dict) and isinstance(key.get("id"), str)
-            ]
+            removed_ids = []
+            for group in groups:
+                if not isinstance(group, dict) or group.get("slug") != slug:
+                    continue
+                keys = group.get("keys")
+                if not isinstance(keys, list):
+                    continue
+                removed_ids.extend(
+                    key.get("id")
+                    for key in keys
+                    if isinstance(key, dict) and isinstance(key.get("id"), str)
+                )
             filtered = [
                 group for group in groups
                 if not (isinstance(group, dict) and group.get("slug") == slug)

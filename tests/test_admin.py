@@ -203,6 +203,32 @@ class AdminTests(GatewayTestCase):
         self.assertIn("cached_tokens", page)
         self.assertIn("Cache", page)
 
+    def test_92_admin_add_key_reports_effective_protocol_for_non_empty_group(self):
+        store = self.gateway_server.keystore
+        store.add_group("gpt", "GPT", "chat")
+        store.add_key("gpt", "test-key-bukan-asli-1111", "utama")
+        server, thread = self.start_admin_server("admin-secret-test")
+        try:
+            port = server.server_address[1]
+            for payload in (
+                {"secret": "test-key-bukan-asli-2222", "label": "dua", "protocol": "messages"},
+                {"secret": "test-key-bukan-asli-3333", "label": "tiga"},
+            ):
+                status, body = self.request_port(
+                    port,
+                    "POST",
+                    "/admin/api/groups/gpt/keys",
+                    payload,
+                    authorization="admin-secret-test",
+                )
+                self.assertEqual(status, 200)
+                response = json.loads(body)
+                self.assertEqual(response["protocol"], "chat")
+                self.assertFalse(response["detected"])
+            self.assertEqual(store.get_group("gpt")["protocol"], "chat")
+        finally:
+            self.stop_admin_server(server, thread)
+
     def test_91_admin_page_displays_detailed_message_log_and_filters(self):
         page = ADMIN_HTML_PATH.read_text(encoding="utf-8")
         for token in (

@@ -273,6 +273,9 @@ def add_key(handler, keystore: KeyStore, slug: str) -> None:
     else:
         pass
 
+    existing_keys = group.get("keys")
+    had_keys = isinstance(existing_keys, list) and bool(existing_keys)
+
     if override:
         protocol, detected = override, False
     else:
@@ -281,11 +284,23 @@ def add_key(handler, keystore: KeyStore, slug: str) -> None:
     try:
         key = keystore.add_key(
             slug, secret, label,
-            protocol if not group.get("keys") else None,
+            protocol if not had_keys else None,
         )
     except (KeyError, ValueError) as exc:
         handler.send_error_body(400, "invalid_request", "invalid_key", str(exc))
         return
+    if had_keys:
+        updated_group = keystore.get_group(slug)
+        effective_protocol = (
+            updated_group.get("protocol")
+            if isinstance(updated_group, dict)
+            else None
+        )
+        if isinstance(effective_protocol, str) and effective_protocol:
+            protocol = effective_protocol
+        else:
+            protocol = "responses"
+        detected = False
     last4 = secret[-4:] if len(secret) >= 4 else secret
     handler.send_json(200, {
         "slug": slug,
@@ -311,7 +326,9 @@ def reset_key_cooldown(handler, keystore: KeyStore, slug: str, key_id: str) -> N
     if not group:
         handler.send_error_body(404, "not_found", "not_found", "Group not found")
         return
-    keys = group.get("keys") or []
+    keys = group.get("keys")
+    if not isinstance(keys, list):
+        keys = []
     target = next(
         (k for k in keys if isinstance(k, dict) and k.get("id") == key_id), None
     )

@@ -152,6 +152,11 @@ def _sanitize_error(message: str, code=None) -> str:
     return combined[:160]
 
 
+def sanitize_error_message(message: str, code=None) -> str:
+    """Public wrapper around the trace error sanitizer."""
+    return _sanitize_error(message, code)
+
+
 class RequestTrace:
     """Per-request observability state: route context, dump id, timing, tokens, messages."""
 

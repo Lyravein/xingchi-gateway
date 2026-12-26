@@ -116,6 +116,66 @@ class StatsTests(GatewayTestCase):
             self.assertEqual(len(summary["recent"]), 4)
             self.assertEqual(summary["recent"][0]["ts"], "2026-11-20T02:00:00Z")
 
+    def test_http_200_sse_errors_count_in_today_and_week_aggregates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = create_config(
+                api_key=UPSTREAM_KEY,
+                base_url=self.base_url,
+                keys_file=self.keys_path,
+                stats_file=os.path.join(directory, "stats.jsonl"),
+            )
+            stats.record(config, {
+                "ts": "2026-11-20T01:00:00Z",
+                "group": "gpt",
+                "model": "m",
+                "status": 200,
+                "error": "server_error: stream failed",
+            })
+            stats.record(config, {
+                "ts": "2026-11-19T01:00:00Z",
+                "group": "gpt",
+                "model": "m",
+                "status": 200,
+                "error_type": "upstream_stream_error",
+            })
+            summary = stats.summarize(
+                config, now=datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+            )
+            self.assertEqual(summary["today"]["groups"]["gpt"]["errors"], 1)
+            self.assertEqual(
+                summary["last_7_days"]["groups"]["gpt"]["errors"], 2
+            )
+
+    def test_stats_write_and_rotation_tighten_existing_file_permissions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "stats.jsonl")
+            backup = path + ".1"
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("existing stats data that will rotate")
+            with open(backup, "w", encoding="utf-8") as handle:
+                handle.write("older stats data")
+            os.chmod(path, 0o644)
+            os.chmod(backup, 0o644)
+            config = create_config(
+                api_key=UPSTREAM_KEY,
+                base_url=self.base_url,
+                keys_file=self.keys_path,
+                stats_file=path,
+            )
+            original = stats.MAX_BYTES
+            stats.MAX_BYTES = 1
+            try:
+                stats.record(config, {
+                    "ts": "2026-11-20T00:00:00Z",
+                    "group": "gpt",
+                    "model": "m",
+                    "status": 200,
+                })
+            finally:
+                stats.MAX_BYTES = original
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+            self.assertEqual(os.stat(backup).st_mode & 0o777, 0o600)
+
     def test_33_rotation_creates_backup_file(self):
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "stats.jsonl")

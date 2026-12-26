@@ -183,3 +183,39 @@ class ToolCallingTests(GatewayTestCase):
             }
         )
         self.assertEqual(translated["tools"], [{"type": "function", "name": "ping"}])
+
+    def test_101_sanitize_duplicate_call_id_pairs_one_to_one(self):
+        from xingchi_gateway.translate import sanitize_tool_pairs_checked
+
+        items = [
+            {"type": "function_call", "call_id": "dup", "name": "ls", "arguments": "{}"},
+            {"type": "function_call", "call_id": "dup", "name": "ls", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "dup", "output": "one"},
+        ]
+        cleaned, changed = sanitize_tool_pairs_checked(items)
+        self.assertTrue(changed)
+        calls = [i for i in cleaned if i.get("type") == "function_call"]
+        outputs = [i for i in cleaned if i.get("type") == "function_call_output"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(outputs), 1)
+        self.assertEqual(outputs[0]["output"], "one")
+
+        only_output = [
+            {"type": "function_call", "call_id": "solo", "name": "ls", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "solo", "output": "a"},
+            {"type": "function_call_output", "call_id": "solo", "output": "b"},
+        ]
+        cleaned_solo, changed_solo = sanitize_tool_pairs_checked(only_output)
+        self.assertTrue(changed_solo)
+        outputs_solo = [
+            i for i in cleaned_solo if i.get("type") == "function_call_output"
+        ]
+        self.assertEqual(len(outputs_solo), 1)
+        self.assertEqual(outputs_solo[0]["output"], "a")
+        self.assertEqual(len(cleaned_solo), 2)
+
+        valid = [
+            {"type": "function_call", "call_id": "ok", "name": "ls", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "ok", "output": "fine"},
+        ]
+        self.assertEqual(sanitize_tool_pairs_checked(valid), (valid, False))

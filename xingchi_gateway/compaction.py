@@ -160,18 +160,70 @@ def _find_clean_cut(items: list, target_cut: int) -> int:
     return cut
 
 
+def _cut_splits_pairs(items: list, candidate: int) -> bool:
+    """Return True when items[:candidate] holds a call answered in items[candidate:]."""
+    head_call_ids = {
+        item.get("call_id")
+        for item in items[:candidate]
+        if isinstance(item, dict)
+        and item.get("type") == "function_call"
+        and isinstance(item.get("call_id"), str)
+        and item.get("call_id")
+    }
+    if not head_call_ids:
+        return False
+    for item in items[candidate:]:
+        if (
+            isinstance(item, dict)
+            and item.get("type") == "function_call_output"
+            and item.get("call_id") in head_call_ids
+        ):
+            return True
+    return False
+
+
 def _fallback_cut(items: list, target_cut: int, min_cut: int) -> int:
     total = len(items)
     lo = max(1, min_cut)
     hi = min(target_cut, total - 1)
+    fallback = None
     for candidate in range(hi, lo - 1, -1):
         item = items[candidate]
         if not (
             isinstance(item, dict)
             and item.get("type") == "function_call_output"
         ):
-            return candidate
+            if not _cut_splits_pairs(items, candidate):
+                return candidate
+            if fallback is None:
+                fallback = candidate
+    if fallback is not None:
+        return fallback
     return max(1, min(lo, total - 1))
+
+
+def _split_tail_orphans(tail: list) -> tuple[list, list]:
+    """Split a tail into kept items and outputs whose function_call is absent."""
+    tail_call_ids = {
+        item.get("call_id")
+        for item in tail
+        if isinstance(item, dict)
+        and item.get("type") == "function_call"
+        and isinstance(item.get("call_id"), str)
+        and item.get("call_id")
+    }
+    kept: list = []
+    orphans: list = []
+    for item in tail:
+        if (
+            isinstance(item, dict)
+            and item.get("type") == "function_call_output"
+            and item.get("call_id") not in tail_call_ids
+        ):
+            orphans.append(item)
+        else:
+            kept.append(item)
+    return kept, orphans
 
 
 def _joined_length(entries: list[list]) -> int:
@@ -249,13 +301,17 @@ def _folded_message(
     end: int,
     tool_max_chars: int,
     compact_max_chars: int = 60000,
+    extra_items: list | None = None,
 ) -> dict:
+    source = list(items[start:end])
+    if extra_items:
+        source.extend(extra_items)
     entries: list[list] = []
-    for item in items[start:end]:
+    for item in source:
         rendered, kind, call_id, raw_len = _render_entry(item, tool_max_chars)
         if rendered:
             entries.append([rendered, kind, call_id, raw_len])
-    count = end - start
+    count = len(source)
     if start == 0:
         header = (
             f"{_FOLDED_PREFIX} ({count} items compacted to stay "
@@ -270,20 +326,23 @@ def _folded_message(
         )
     if not entries:
         body = "(empty)"
+    elif compact_max_chars > 0:
+        body_budget = compact_max_chars - len(header)
+        if body_budget > 0:
+            body = "\n\n".join(_apply_char_budget(entries, body_budget))
+        else:
+            body = ""
     else:
-        body_budget = (
-            max(400, compact_max_chars - len(header))
-            if compact_max_chars > 0
-            else 0
-        )
-        lines = _apply_char_budget(entries, body_budget)
-        body = "\n\n".join(lines)
+        body = "\n\n".join(_apply_char_budget(entries, 0))
+    text = header + body
+    if compact_max_chars > 0 and len(text) > compact_max_chars:
+        text = text[:compact_max_chars]
     return {
         "role": "user",
         "content": [
             {
                 "type": "input_text",
-                "text": header + body,
+                "text": text,
             }
         ],
     }
@@ -340,7 +399,12 @@ def compact_input_items(
             return [
                 _folded_message(items, 0, total, tool_max_chars, compact_max_chars)
             ], total
-        return items[-1:], total - 1
+        kept_tail, _ = _split_tail_orphans(items[-1:])
+        if not kept_tail:
+            return [
+                _folded_message(items, 0, total, tool_max_chars, compact_max_chars)
+            ], total
+        return kept_tail, total - len(kept_tail)
 
     min_fold = total - keep_budget
     chunk_size = max(1, max_items // 3)
@@ -351,31 +415,50 @@ def compact_input_items(
         cut = _find_clean_cut(items, target_cut)
         if cut >= total:
             cut = _fallback_cut(items, target_cut, min_fold)
-        return items[cut:], cut
+        kept_tail, _ = _split_tail_orphans(items[cut:])
+        if not kept_tail:
+            return [
+                _folded_message(items, 0, total, tool_max_chars, compact_max_chars)
+            ], total
+        return kept_tail, total - len(kept_tail)
 
     if chunk_size >= 10:
         slices = _compute_incremental_slices(items, max_items, chunk_size)
         if slices:
             per_block_budget = (
-                max(400, compact_max_chars // _MAX_FOLDED_BLOCKS)
+                max(1, compact_max_chars // _MAX_FOLDED_BLOCKS)
                 if compact_max_chars > 0
                 else 0
             )
+            last_cut = slices[-1][1]
+            kept_tail, orphans = _split_tail_orphans(items[last_cut:])
             folded_blocks = [
                 _folded_message(
-                    items, start, end, tool_max_chars, per_block_budget
+                    items,
+                    start,
+                    end,
+                    tool_max_chars,
+                    per_block_budget,
+                    extra_items=orphans if idx == len(slices) - 1 else None,
                 )
-                for start, end in slices
+                for idx, (start, end) in enumerate(slices)
             ]
-            last_cut = slices[-1][1]
-            return folded_blocks + items[last_cut:], last_cut
+            return folded_blocks + kept_tail, total - len(kept_tail)
 
     cut = _find_clean_cut(items, target_cut)
     if cut >= total:
         cut = _fallback_cut(items, target_cut, min_fold)
+    kept_tail, orphans = _split_tail_orphans(items[cut:])
     return [
-        _folded_message(items, 0, cut, tool_max_chars, compact_max_chars)
-    ] + items[cut:], cut
+        _folded_message(
+            items,
+            0,
+            cut,
+            tool_max_chars,
+            compact_max_chars,
+            extra_items=orphans or None,
+        )
+    ] + kept_tail, total - len(kept_tail)
 
 
 def compact_responses_body(

@@ -140,6 +140,31 @@ class TranslateProxyTests(GatewayTestCase):
             ],
         )
 
+    def test_non_string_chat_model_returns_400_and_records_trace_error(self):
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            stats_path = os.path.join(directory, "stats.jsonl")
+            server, thread = self.start_server(stats_file=stats_path)
+            try:
+                status, body = self.request_port(
+                    server.server_address[1],
+                    "POST",
+                    "/v1/chat/completions",
+                    {"model": {"invalid": True}, "messages": []},
+                    authorization=GATEWAY_KEY,
+                )
+                self.assertEqual(status, 400)
+                self.assertIn(b"model must be a string", body)
+            finally:
+                self.stop_admin_server(server, thread)
+
+            with open(stats_path, "r", encoding="utf-8") as handle:
+                entry = json.loads(handle.readline())
+            self.assertEqual(entry["status"], 400)
+            self.assertIn("model must be a string", entry["error"])
+
     def test_2_upstream_headers(self):
         self.upstream.fixture["responses_payload"] = {
             "id": "resp_headers",
@@ -914,3 +939,167 @@ class TranslateProxyTests(GatewayTestCase):
         self.assertEqual(h1["session_id"], h2["session_id"])
         self.assertNotEqual(b1["prompt_cache_key"], b3["prompt_cache_key"])
         self.assertNotEqual(h1["session_id"], h3["session_id"])
+
+    def test_97_non_string_model_and_cache_key_inputs(self):
+        from xingchi_gateway.config import DEFAULT_MODEL
+        from xingchi_gateway.translate import (
+            derive_prompt_cache_key,
+            translate_chat_request,
+        )
+
+        with self.assertRaises(ValueError):
+            translate_chat_request(
+                {"model": 123, "messages": [{"role": "user", "content": "Hi"}]}
+            )
+        with self.assertRaises(ValueError):
+            translate_chat_request(
+                {"model": ["gpt"], "messages": [{"role": "user", "content": "Hi"}]}
+            )
+        self.assertEqual(
+            translate_chat_request({"messages": [{"role": "user", "content": "Hi"}]})[
+                "model"
+            ],
+            DEFAULT_MODEL,
+        )
+        key_int = derive_prompt_cache_key(123, None, [])
+        key_str = derive_prompt_cache_key("123", "", [])
+        self.assertEqual(key_int, key_str)
+
+    def test_98_non_stream_refusal_and_content_filter(self):
+        self.upstream.fixture["responses_payload"] = {
+            "id": "resp_refusal",
+            "model": "gpt-6.1-sol",
+            "status": "incomplete",
+            "incomplete_details": {"reason": "content_filter"},
+            "output": [
+                {
+                    "type": "message",
+                    "content": [
+                        {"type": "refusal", "refusal": "Saya tidak bisa"},
+                        {"type": "output_text", "text": "Maaf"},
+                    ],
+                }
+            ],
+            "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
+        }
+        status, _, body = self.post_chat(
+            {"model": "gpt-6.1-sol", "messages": [{"role": "user", "content": "Hi"}]}
+        )
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        choice = payload["choices"][0]
+        self.assertEqual(choice["finish_reason"], "content_filter")
+        message = choice["message"]
+        self.assertEqual(message["content"], "Maaf")
+        self.assertEqual(message["refusal"], "Saya tidak bisa")
+
+    def test_99_strip_instructions_deeply_nested_and_audio_input(self):
+        from xingchi_gateway.translate import (
+            strip_instructions,
+            translate_chat_request,
+        )
+
+        deep = {"leaf": 1}
+        for _ in range(2500):
+            deep = {"nested": deep}
+        stripped = strip_instructions({"instructions": "x", "root": deep})
+        self.assertNotIn("instructions", stripped)
+        node = stripped["root"]
+        depth = 0
+        while isinstance(node, dict) and "nested" in node:
+            node = node["nested"]
+            depth += 1
+        self.assertEqual(depth, 2500)
+        self.assertEqual(node, {"leaf": 1})
+
+        translated = translate_chat_request(
+            {
+                "model": "gpt-6.1-sol",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Dengar"},
+                            {
+                                "type": "input_audio",
+                                "input_audio": {"data": "AAA", "format": "wav"},
+                            },
+                        ],
+                    }
+                ],
+            }
+        )
+        parts = translated["input"][0]["content"]
+        self.assertIn(
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "AAA", "format": "wav"},
+            },
+            parts,
+        )
+
+    def test_101_handler_io_bounds_trailers_and_handles_recursion_and_flush(self):
+        import io
+
+        from xingchi_gateway.handler_io import HandlerIO, RequestBodyTooLarge
+
+        class DummyHandler(HandlerIO):
+            def __init__(self, rfile=None, wfile=None):
+                self.rfile = rfile
+                self.wfile = wfile
+
+        trailer_heavy = b"0\r\n" + (b"X-T: y\r\n" * 100) + b"\r\n"
+        handler = DummyHandler(rfile=io.BytesIO(trailer_heavy))
+        with self.assertRaises(RequestBodyTooLarge):
+            handler._read_chunked_body(100)
+
+        line_heavy = b"0\r\n" + (b"X: y\r\n" * 100) + b"\r\n"
+        handler = DummyHandler(rfile=io.BytesIO(line_heavy))
+        with self.assertRaises(RequestBodyTooLarge):
+            handler._read_chunked_body(1024 * 1024)
+
+        handler = DummyHandler(rfile=io.BytesIO(b"0\r\n\r\n"))
+        self.assertEqual(handler._read_chunked_body(1000), b"")
+
+        deep_json = b"[" * 2000 + b"]" * 2000
+        handler = DummyHandler()
+        self.assertEqual(handler.parse_json_body(deep_json), (None, False))
+
+        class BrokenWFile:
+            def write(self, data):
+                return len(data)
+
+            def flush(self):
+                raise BrokenPipeError()
+
+        handler = DummyHandler(wfile=BrokenWFile())
+        self.assertFalse(handler.flush_client())
+        self.assertFalse(handler.write_sse_json({"ok": True}))
+
+        handler = DummyHandler(wfile=io.BytesIO())
+        self.assertTrue(handler.flush_client())
+        self.assertTrue(handler.write_sse_json({"ok": True}))
+
+    def test_100_derive_prompt_cache_key_distinguishes_image_only_prompts(self):
+        from xingchi_gateway.translate import derive_prompt_cache_key
+
+        items_a = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_image", "image_url": "https://example.com/a.png"}
+                ],
+            }
+        ]
+        items_b = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_image", "image_url": "https://example.com/b.png"}
+                ],
+            }
+        ]
+        self.assertNotEqual(
+            derive_prompt_cache_key("gpt-6.1-sol", "", items_a),
+            derive_prompt_cache_key("gpt-6.1-sol", "", items_b),
+        )

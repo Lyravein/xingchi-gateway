@@ -42,6 +42,13 @@ def _file_sig(path: str):
         return None
 
 
+def _permissions_600(path: str) -> None:
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 def _rotate(path: str) -> None:
     try:
         if os.path.getsize(path) <= MAX_BYTES:
@@ -67,6 +74,9 @@ def record(config, entry: dict) -> None:
                 os.write(fd, line)
             finally:
                 os.close(fd)
+            _permissions_600(path)
+            if os.path.exists(path + ".1"):
+                _permissions_600(path + ".1")
     except Exception as exc:
         sys.stderr.write(f"stats: {exc}\n")
 
@@ -118,7 +128,11 @@ def _add(bucket: dict, entry: dict) -> None:
         row = target.setdefault(name, dict(_ZERO))
         row["count"] += 1
         status = entry.get("status")
-        if isinstance(status, int) and status >= 400:
+        if (
+            (isinstance(status, int) and status >= 400)
+            or bool(entry.get("error"))
+            or bool(entry.get("error_type"))
+        ):
             row["errors"] += 1
         if _int(entry.get("compacted")) > 0:
             row["compacted"] += 1
