@@ -11,6 +11,50 @@ from .helpers import GATEWAY_KEY, UPSTREAM_KEY, GatewayTestCase
 
 
 class UpstreamPoolTests(GatewayTestCase):
+    def test_generated_codex_user_agent_and_override(self):
+        from xingchi_gateway.config import default_codex_user_agent
+        from xingchi_gateway.upstream import upstream_headers
+
+        default_config = create_config(api_key="edge-key", base_url="http://127.0.0.1:1")
+        default_headers = upstream_headers(default_config)
+        self.assertEqual(
+            default_headers["User-Agent"],
+            default_codex_user_agent(),
+        )
+        self.assertTrue(default_headers["User-Agent"].startswith("codex_cli_rs/0.177.3 ("))
+
+        override_config = create_config(
+            api_key="edge-key",
+            base_url="http://127.0.0.1:1",
+            user_agent="custom-agent/1.0",
+        )
+        self.assertEqual(
+            upstream_headers(override_config)["User-Agent"],
+            "custom-agent/1.0",
+        )
+
+    def test_upstream_headers_stream_and_edge_cases(self):
+        from xingchi_gateway.upstream import upstream_headers
+
+        config = create_config(
+            api_key="edge-key",
+            base_url="http://127.0.0.1:1",
+            originator="  codex_cli_rs  ",
+            openai_beta=" off ",
+            user_agent="custom-agent/1.0",
+        )
+
+        json_headers = upstream_headers(config, body=b'{"stream":false}')
+        stream_headers = upstream_headers(config, body=b'{"stream":true}')
+        malformed_headers = upstream_headers(config, body=b"not-json")
+
+        self.assertEqual(json_headers["Accept"], "application/json")
+        self.assertEqual(malformed_headers["Accept"], "application/json")
+        self.assertEqual(stream_headers["Accept"], "text/event-stream")
+        self.assertEqual(json_headers["originator"], "codex_cli_rs")
+        self.assertEqual(json_headers["User-Agent"], "custom-agent/1.0")
+        self.assertNotIn("OpenAI-Beta", json_headers)
+
     def test_55_reuses_keep_alive_connection_and_retries_stale_socket(self):
         client_ports = []
         close_after_first = {"enabled": False}

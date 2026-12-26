@@ -63,13 +63,35 @@ def upstream_headers(
     config: GatewayConfig,
     api_key: str | None = None,
     session_id: str | None = None,
+    body: bytes | None = None,
 ) -> dict:
     secret = config.api_key if api_key is None else api_key
+    accept = "application/json"
+    if isinstance(body, bytes):
+        try:
+            payload = json.loads(body.decode("utf-8"))
+            if isinstance(payload, dict) and payload.get("stream") is True:
+                accept = "text/event-stream"
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            pass
+
+    originator = getattr(config, "originator", "codex_cli_rs")
+    originator = str(originator).strip()
+    if not originator or "\r" in originator or "\n" in originator:
+        originator = "codex_cli_rs"
     headers = {
         "Authorization": f"Bearer {secret}",
         "Content-Type": "application/json",
+        "Accept": accept,
         "User-Agent": config.user_agent,
+        "originator": originator,
     }
+    openai_beta = getattr(config, "openai_beta", "responses=experimental")
+    openai_beta = str(openai_beta).strip()
+    if "\r" in openai_beta or "\n" in openai_beta:
+        openai_beta = "responses=experimental"
+    if openai_beta:
+        headers["OpenAI-Beta"] = openai_beta
     if isinstance(session_id, str) and session_id.strip():
         headers["session_id"] = session_id.strip()
     return headers
@@ -255,7 +277,7 @@ def open_upstream(
 ):
     url = upstream_url(config, path)
     scheme, host, port, target = _split_url(url)
-    headers = upstream_headers(config, api_key, session_id=session_id)
+    headers = upstream_headers(config, api_key, session_id=session_id, body=body)
 
     if _uses_proxy(scheme, host) or scheme not in ("http", "https"):
         request = urllib.request.Request(

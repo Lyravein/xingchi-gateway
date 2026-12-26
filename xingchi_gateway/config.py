@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import math
 import os
+import platform
 from dataclasses import dataclass
 
 DEFAULT_BASE_URL = "https://api.xingchiapi.com"
-DEFAULT_USER_AGENT = "codex_cli_rs/0.177.3"
+DEFAULT_CODEX_VERSION = "0.177.3"
+DEFAULT_USER_AGENT = f"codex_cli_rs/{DEFAULT_CODEX_VERSION}"
 DEFAULT_MODEL = "gpt-6.1-sol"
 DEFAULT_DEBUG_MAX_BODY = 262144
 DEFAULT_MAX_INPUT_ITEMS = 90
@@ -62,6 +64,8 @@ class GatewayConfig:
     rate_limit_burst: int = DEFAULT_RATE_LIMIT_BURST
     max_concurrent: int = DEFAULT_MAX_CONCURRENT
     upstream_429_cooldown: float = DEFAULT_UPSTREAM_429_COOLDOWN
+    originator: str = "codex_cli_rs"
+    openai_beta: str = "responses=experimental"
 
 
 def load_dotenv(path: str = ".env") -> None:
@@ -101,8 +105,43 @@ def _normalize_base_url(value: str) -> str:
     return value.rstrip("/") or DEFAULT_BASE_URL
 
 
+def _terminal_token() -> str:
+    program = os.environ.get("TERM_PROGRAM", "").strip()
+    if program:
+        version = os.environ.get("TERM_PROGRAM_VERSION", "").strip()
+        return f"{program}/{version}" if version else program
+    term = os.environ.get("TERM", "").strip()
+    return term or "unknown"
+
+
+def default_codex_user_agent() -> str:
+    os_name = platform.system().strip() or "Unknown"
+    os_version = platform.release().strip() or "unknown"
+    arch = platform.machine().strip() or "unknown"
+    return (
+        f"codex_cli_rs/{DEFAULT_CODEX_VERSION} "
+        f"({os_name} {os_version}; {arch}) {_terminal_token()}"
+    )
+
+
 def _normalize_user_agent(value: str) -> str:
-    return value or DEFAULT_USER_AGENT
+    return value or default_codex_user_agent()
+
+
+def _normalize_header_value(value: str | None, default: str) -> str:
+    if value is None:
+        return default
+    normalized = str(value).strip()
+    if "\r" in normalized or "\n" in normalized:
+        return default
+    return normalized
+
+
+def _normalize_optional_header(value: str | None, default: str) -> str:
+    normalized = _normalize_header_value(value, default)
+    if normalized.lower() in _FALSE_VALUES:
+        return ""
+    return normalized
 
 def _sibling_path(keys_file: str, name: str) -> str:
     return os.path.join(os.path.dirname(os.path.abspath(keys_file)), name)
@@ -204,9 +243,9 @@ def config_from_env() -> GatewayConfig:
         base_url = DEFAULT_BASE_URL
     base_url = base_url.rstrip("/")
 
-    user_agent = os.environ.get("XINGCHI_USER_AGENT", DEFAULT_USER_AGENT).strip()
+    user_agent = os.environ.get("XINGCHI_USER_AGENT", "").strip()
     if not user_agent:
-        user_agent = DEFAULT_USER_AGENT
+        user_agent = default_codex_user_agent()
 
     host = os.environ.get("GATEWAY_HOST", "127.0.0.1").strip() or "127.0.0.1"
 
@@ -285,6 +324,12 @@ def config_from_env() -> GatewayConfig:
         upstream_429_cooldown=_env_non_negative_float(
             None, "GATEWAY_UPSTREAM_429_COOLDOWN", DEFAULT_UPSTREAM_429_COOLDOWN
         ),
+        originator=_normalize_header_value(
+            os.environ.get("XINGCHI_ORIGINATOR"), "codex_cli_rs"
+        ) or "codex_cli_rs",
+        openai_beta=_normalize_optional_header(
+            os.environ.get("XINGCHI_OPENAI_BETA"), "responses=experimental"
+        ),
     )
 
 
@@ -345,6 +390,8 @@ def create_config(
     rate_limit_burst: int | None = None,
     max_concurrent: int | None = None,
     upstream_429_cooldown: float | None = None,
+    originator: str | None = None,
+    openai_beta: str | None = None,
 ) -> GatewayConfig:
     env_api_key = os.environ.get("XINGCHI_API_KEY", "")
     resolved_api_key = (env_api_key if api_key is None else api_key).strip()
@@ -367,7 +414,7 @@ def create_config(
         ),
         user_agent=_normalize_user_agent(
             _env_value(
-                user_agent, "XINGCHI_USER_AGENT", DEFAULT_USER_AGENT
+                user_agent, "XINGCHI_USER_AGENT", ""
             ).strip()
         ),
         host=_env_value(host, "GATEWAY_HOST", "127.0.0.1").strip()
@@ -447,5 +494,15 @@ def create_config(
             upstream_429_cooldown,
             "GATEWAY_UPSTREAM_429_COOLDOWN",
             DEFAULT_UPSTREAM_429_COOLDOWN,
+        ),
+        originator=_normalize_header_value(
+            originator if originator is not None
+            else os.environ.get("XINGCHI_ORIGINATOR"),
+            "codex_cli_rs",
+        ) or "codex_cli_rs",
+        openai_beta=_normalize_optional_header(
+            openai_beta if openai_beta is not None
+            else os.environ.get("XINGCHI_OPENAI_BETA"),
+            "responses=experimental",
         ),
     )

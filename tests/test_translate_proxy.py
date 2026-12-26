@@ -187,6 +187,45 @@ class TranslateProxyTests(GatewayTestCase):
         self.assertEqual(
             headers.get("User-Agent"), DEFAULT_USER_AGENT
         )
+        self.assertEqual(headers.get("originator"), "codex_cli_rs")
+        self.assertEqual(headers.get("Accept"), "application/json")
+        self.assertEqual(headers.get("OpenAI-Beta"), "responses=experimental")
+
+    def test_streaming_upstream_accept_header(self):
+        self.upstream.fixture["responses_content_type"] = "text/event-stream"
+        self.upstream.fixture["responses_events"] = [
+            {
+                "type": "response.completed",
+                "data": {
+                    "response": {
+                        "id": "resp_stream_headers",
+                        "output": [],
+                        "usage": {},
+                    }
+                },
+            }
+        ]
+        status, _, _ = self.post_chat(
+            {
+                "model": "gpt-6.1-sol",
+                "stream": True,
+                "messages": [{"role": "user", "content": "Hello"}],
+            }
+        )
+        self.assertEqual(status, 200)
+        headers = self.upstream.requests[-1]["headers"]
+        self.assertEqual(headers.get("Accept"), "text/event-stream")
+
+    def test_disabled_openai_beta_header(self):
+        config = create_config(
+            api_key=UPSTREAM_KEY,
+            base_url=self.base_url,
+            openai_beta="off",
+        )
+        from xingchi_gateway.upstream import upstream_headers
+
+        headers = upstream_headers(config)
+        self.assertNotIn("OpenAI-Beta", headers)
 
     def test_3_text_response_usage_and_no_instructions(self):
         self.upstream.fixture["responses_payload"] = {
