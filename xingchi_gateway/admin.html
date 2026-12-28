@@ -95,6 +95,8 @@ details.msg-detail[open] summary::before{content:"-"}
 .detail-item b{display:block;color:var(--muted);font-weight:500;font-size:11px}
 .detail-item span{font-family:var(--font-mono);color:var(--text)}
 .detail-err{grid-column:1 / -1;padding-top:6px;border-top:1px solid var(--divider);color:var(--err);font-family:var(--font-mono);word-break:break-word}
+.detail-span{grid-column:1 / -1}
+.detail-span .detail-grid{margin-top:0}
 .summary-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-top:18px}
 .summary-block{min-width:0}
 .summary-block.full{grid-column:1 / -1}
@@ -176,6 +178,16 @@ details.msg-detail[open] summary::before{content:"-"}
         </div>
       </div>
       <div id="usage"></div>
+    </section>
+
+    <section class="section" aria-labelledby="headersHeading">
+      <div class="section-head">
+        <div>
+          <h2 id="headersHeading">Upstream headers</h2>
+          <p class="section-sub">Live outbound config (Authorization redacted)</p>
+        </div>
+      </div>
+      <div id="headerProfile"></div>
     </section>
 
     <div class="manage-grid">
@@ -424,6 +436,18 @@ function buildMessageCell(r) {
     item.append(el("b", "", k), el("span", "", v));
     grid.append(item);
   });
+  if (r.upstream_headers && typeof r.upstream_headers === "object" && !Array.isArray(r.upstream_headers) && Object.keys(r.upstream_headers).length) {
+    const wrap = el("div", "detail-span");
+    wrap.append(el("b", "", "Upstream headers sent"));
+    const hgrid = el("div", "detail-grid");
+    Object.keys(r.upstream_headers).forEach(k => {
+      const item = el("div", "detail-item");
+      item.append(el("b", "", k), el("span", "", r.upstream_headers[k]));
+      hgrid.append(item);
+    });
+    wrap.append(hgrid);
+    grid.append(wrap);
+  }
   if (r.error) {
     grid.append(el("div", "detail-err", "Error: " + r.error));
   }
@@ -667,6 +691,37 @@ async function loadStats() {
   }
 }
 
+async function loadHeaderProfile() {
+  const box = document.querySelector("#headerProfile");
+  if (!box) return;
+  box.textContent = "";
+  let b;
+  try {
+    b = await api("/admin/api/upstream-headers");
+  } catch (err) {
+    showStateBox(box, "Failed to load upstream headers: " + err.message, "Retry", loadHeaderProfile);
+    return;
+  }
+  const h = b.headers || {};
+  const grid = el("div", "detail-grid");
+  const cacheOn = Boolean(b.prompt_cache_key_enabled);
+  const fields = [
+    ["User-Agent", h["User-Agent"] || "-"],
+    ["originator", h.originator || "-"],
+    ["OpenAI-Beta", b.openai_beta_enabled ? (h["OpenAI-Beta"] || "-") : "disabled"],
+    ["Accept", b.accept_rule || "-"],
+    ["session_id", (b.session_id_rule || "-") + (cacheOn ? " (enabled)" : " (disabled)")],
+    ["Content-Type", h["Content-Type"] || "-"],
+    ["Authorization", b.authorization || "Bearer <redacted>"],
+  ];
+  fields.forEach(([k, v]) => {
+    const item = el("div", "detail-item");
+    item.append(el("b", "", k), el("span", "", v));
+    grid.append(item);
+  });
+  box.append(grid);
+}
+
 async function load() {
   const groupsBox = document.querySelector("#groups");
   groupsBox.textContent = "";
@@ -723,6 +778,7 @@ async function load() {
 
   connState.textContent = "Connected · " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
   await loadStats();
+  await loadHeaderProfile();
 }
 
 async function resetCooldown(slug, id) {

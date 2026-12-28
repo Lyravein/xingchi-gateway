@@ -24,6 +24,7 @@ from .keystore import (
 from .upstream import (
     UpstreamFailure,
     request_upstream,
+    upstream_headers,
 )
 
 _ADMIN_PAGE_PATH = Path(__file__).with_name("admin.html")
@@ -52,6 +53,30 @@ def authorized(handler) -> bool:
     except AttributeError:
         return False
 
+
+_SAFE_HEADER_KEYS = ("User-Agent", "originator", "OpenAI-Beta", "Content-Type")
+
+def upstream_header_profile(config) -> dict:
+    """Describe the live effective outbound header config without any secret."""
+    raw = upstream_headers(config)
+    headers = {
+        k: raw[k]
+        for k in _SAFE_HEADER_KEYS
+        if isinstance(raw.get(k), str)
+    }
+    cache_key = bool(getattr(config, "prompt_cache_key_enabled", False))
+    return {
+        "headers": headers,
+        "openai_beta_enabled": bool(headers.get("OpenAI-Beta")),
+        "accept_rule": "text/event-stream when stream=true, otherwise application/json",
+        "prompt_cache_key_enabled": cache_key,
+        "session_id_rule": (
+            "UUID derived from prompt_cache_key"
+            if cache_key
+            else "disabled (GATEWAY_PROMPT_CACHE_KEY=off)"
+        ),
+        "authorization": "Bearer <redacted>",
+    }
 
 def handle_admin(handler, keystore: KeyStore) -> bool:
     path = urlsplit(handler.path).path
@@ -84,6 +109,9 @@ def handle_admin(handler, keystore: KeyStore) -> bool:
         return True
     if handler.command == "GET" and path == "/admin/api/groups":
         handler.send_json(200, {"groups": keystore.list_groups()})
+        return True
+    if handler.command == "GET" and path == "/admin/api/upstream-headers":
+        handler.send_json(200, upstream_header_profile(handler.config))
         return True
     if handler.command == "GET" and path == "/admin/api/stats":
         if not handler.config.stats_file:

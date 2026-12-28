@@ -185,6 +185,7 @@ class RequestTrace:
         self.tools_count: int | None = None
         self.msg_chars: int | None = None
         self.session_tag: str = ""
+        self.upstream_headers: dict[str, str] = {}
         self.error: str = ""
 
 
@@ -260,6 +261,8 @@ class TraceMixin:
             record_obj["msg_chars"] = trace.msg_chars
         if trace.session_tag:
             record_obj["session_tag"] = trace.session_tag
+        if trace.upstream_headers:
+            record_obj["upstream_headers"] = trace.upstream_headers
         if trace.error:
             record_obj["error"] = trace.error
         stats.record(trace.config, record_obj)

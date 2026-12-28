@@ -504,3 +504,106 @@ class StatsTests(GatewayTestCase):
             self.assertIn("User account is not active", err_entry["error"])
             self.assertNotIn("sk-secret1234567890", err_entry["error"])
             self.assertIn("[redacted]", err_entry["error"])
+
+    def test_97_upstream_headers_recorded_for_stream_and_non_stream(self):
+        import uuid
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "stats.jsonl")
+            self.upstream.fixture["responses_payload"] = {
+                "id": "resp_hdr",
+                "model": "gpt-6.1-sol",
+                "output": [],
+                "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
+            }
+            server, thread = self.start_server(
+                stats_file=path, admin_token="admin-secret-test"
+            )
+            try:
+                port = server.server_address[1]
+                status, _ = self.request_port(
+                    port, "POST", "/v1/chat/completions", CHAT_BODY,
+                    authorization=GATEWAY_KEY,
+                )
+                self.assertEqual(status, 200)
+
+                self.upstream.fixture["responses_content_type"] = "text/event-stream"
+                self.upstream.fixture["responses_events"] = [
+                    {
+                        "type": "response.created",
+                        "data": {
+                            "type": "response.created",
+                            "response": {"id": "resp_hdr_s", "status": "in_progress"},
+                        },
+                    },
+                    {
+                        "type": "response.output_text.delta",
+                        "data": {"type": "response.output_text.delta", "delta": "Hai"},
+                    },
+                    {
+                        "type": "response.completed",
+                        "data": {
+                            "type": "response.completed",
+                            "response": {
+                                "id": "resp_hdr_s",
+                                "status": "completed",
+                                "usage": {
+                                    "input_tokens": 4,
+                                    "output_tokens": 1,
+                                    "total_tokens": 5,
+                                },
+                            },
+                        },
+                    },
+                ]
+                stream_body = dict(CHAT_BODY, stream=True)
+                status, _ = self.request_port(
+                    port, "POST", "/v1/chat/completions", stream_body,
+                    authorization=GATEWAY_KEY,
+                )
+                self.assertEqual(status, 200)
+
+                status, body = self.request_port(
+                    port, "GET", "/admin/api/stats",
+                    authorization="admin-secret-test",
+                )
+                self.assertEqual(status, 200)
+                recent = json.loads(body)["recent"]
+            finally:
+                self.stop_admin_server(server, thread)
+
+            entries = self.read_lines(path)
+            self.assertEqual(len(entries), 2)
+            for entry in entries:
+                headers = entry["upstream_headers"]
+                self.assertNotIn("Authorization", headers)
+                for key in (
+                    "User-Agent", "originator", "OpenAI-Beta",
+                    "Accept", "Content-Type", "session_id",
+                ):
+                    self.assertIn(key, headers)
+                self.assertEqual(headers["originator"], "codex_cli_rs")
+                self.assertEqual(headers["OpenAI-Beta"], "responses=experimental")
+                self.assertEqual(headers["Content-Type"], "application/json")
+                self.assertIn("codex", headers["User-Agent"].lower())
+                uuid.UUID(headers["session_id"])
+                self.assertNotIn(UPSTREAM_KEY, json.dumps(entry))
+
+            non_stream = next(e for e in entries if not e["stream"])
+            streamed = next(e for e in entries if e["stream"])
+            self.assertEqual(non_stream["upstream_headers"]["Accept"], "application/json")
+            self.assertEqual(streamed["upstream_headers"]["Accept"], "text/event-stream")
+
+            recent_by_stream = {r["stream"]: r for r in recent}
+            self.assertEqual(len(recent_by_stream), 2)
+            self.assertEqual(
+                recent_by_stream[False]["upstream_headers"]["Accept"],
+                "application/json",
+            )
+            self.assertEqual(
+                recent_by_stream[True]["upstream_headers"]["Accept"],
+                "text/event-stream",
+            )
+            for record in recent:
+                self.assertNotIn("Authorization", record["upstream_headers"])
+                self.assertNotIn(UPSTREAM_KEY, json.dumps(record))

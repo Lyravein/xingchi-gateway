@@ -28,6 +28,7 @@ from .upstream import (
     UpstreamFailure,
     parse_error_body,
     request_upstream,
+    upstream_headers,
 )
 
 MODELS_FALLBACK = {
@@ -42,6 +43,16 @@ MODELS_FALLBACK = {
 }
 
 _READ_ERRORS = (http.client.HTTPException, http.client.IncompleteRead, OSError)
+
+# Non-secret outbound headers recorded on the trace for admin inspection.
+_RECORDED_UPSTREAM_HEADERS = (
+    "User-Agent",
+    "originator",
+    "OpenAI-Beta",
+    "Accept",
+    "Content-Type",
+    "session_id",
+)
 
 
 class ProxyMixin(TraceMixin, StreamMixin):
@@ -110,6 +121,14 @@ class ProxyMixin(TraceMixin, StreamMixin):
                     trace.context["key_label"] = label
                 if body is not None:
                     self.dump_upstream(trace, secret, path, body)
+                raw_headers = upstream_headers(
+                    self.config, api_key=secret, session_id=session_id, body=body
+                )
+                trace.upstream_headers = {
+                    k: v
+                    for k, v in raw_headers.items()
+                    if k in _RECORDED_UPSTREAM_HEADERS and isinstance(v, str)
+                }
 
             for attempt in range(2):
                 attempt_started = time.monotonic()

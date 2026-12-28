@@ -241,3 +241,87 @@ class AdminTests(GatewayTestCase):
             "logoutBtn",
         ):
             self.assertIn(token, page)
+
+    def test_93_admin_upstream_headers_endpoint_redacts_authorization(self):
+        from .helpers import UPSTREAM_KEY
+
+        server, thread = self.start_admin_server("admin-secret-test")
+        try:
+            port = server.server_address[1]
+            status, _ = self.request_port(port, "GET", "/admin/api/upstream-headers")
+            self.assertEqual(status, 401)
+            status, body = self.request_port(
+                port, "GET", "/admin/api/upstream-headers",
+                authorization="admin-secret-test",
+            )
+            self.assertEqual(status, 200)
+            text = body.decode("utf-8")
+            payload = json.loads(text)
+            headers = payload["headers"]
+            self.assertEqual(headers["originator"], "codex_cli_rs")
+            self.assertTrue(headers["User-Agent"])
+            self.assertEqual(headers["OpenAI-Beta"], "responses=experimental")
+            self.assertEqual(headers["Content-Type"], "application/json")
+            self.assertTrue(payload["openai_beta_enabled"])
+            self.assertIn("text/event-stream", payload["accept_rule"])
+            self.assertTrue(payload["prompt_cache_key_enabled"])
+            self.assertEqual(payload["session_id_rule"], "UUID derived from prompt_cache_key")
+            self.assertEqual(payload["authorization"], "Bearer <redacted>")
+            self.assertNotIn("Authorization", headers)
+            self.assertNotIn(UPSTREAM_KEY, text)
+        finally:
+            self.stop_admin_server(server, thread)
+
+    def test_94_admin_upstream_headers_disabled_openai_beta_and_cache_key(self):
+        server, thread = self.start_server(
+            admin_token="admin-secret-test",
+            openai_beta="off",
+            prompt_cache_key_enabled=False,
+        )
+        try:
+            port = server.server_address[1]
+            status, body = self.request_port(
+                port, "GET", "/admin/api/upstream-headers",
+                authorization="admin-secret-test",
+            )
+            self.assertEqual(status, 200)
+            payload = json.loads(body)
+            self.assertFalse(payload["openai_beta_enabled"])
+            self.assertNotIn("OpenAI-Beta", payload["headers"])
+            self.assertFalse(payload["prompt_cache_key_enabled"])
+            self.assertEqual(
+                payload["session_id_rule"], "disabled (GATEWAY_PROMPT_CACHE_KEY=off)"
+            )
+        finally:
+            self.stop_admin_server(server, thread)
+
+    def test_95_admin_upstream_headers_works_with_stats_disabled(self):
+        server, thread = self.start_server(
+            admin_token="admin-secret-test", stats_file="off"
+        )
+        try:
+            self.assertEqual(server.gateway_config.stats_file, "")
+            port = server.server_address[1]
+            status, body = self.request_port(
+                port, "GET", "/admin/api/upstream-headers",
+                authorization="admin-secret-test",
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["authorization"], "Bearer <redacted>")
+        finally:
+            self.stop_admin_server(server, thread)
+
+    def test_96_admin_page_has_upstream_headers_card_and_per_request_headers(self):
+        page = ADMIN_HTML_PATH.read_text(encoding="utf-8")
+        for token in (
+            'id="headerProfile"',
+            "Upstream headers",
+            "Live outbound config (Authorization redacted)",
+            "loadHeaderProfile",
+            "/admin/api/upstream-headers",
+            "upstream_headers",
+            "Bearer <redacted>",
+        ):
+            self.assertIn(token, page)
+        # Dynamic values must never be injected via innerHTML.
+        self.assertNotIn("innerHTML", page)
